@@ -18,7 +18,7 @@ test('|P|=0, Anker-Zeile weg: items-Zeile und Kind-Daten am Anker werden geloesc
   const db = base();
   H.item(db, 'i1', 'u1', 'topic', 'gone');
   H.progress(db, 'e', 'gone'); H.attach(db, 'a', 'gone', 'x.bin');
-  assert.deepEqual(purge(db), { dissolved: 0, reanchored: 0, cleared: 0, deleted: 1 });
+  assert.deepEqual(purge(db), { dissolved: 0, reanchored: 0, cleared: 0, deleted: 1, storedFiles: ['x.bin'] });
   assert.equal(count(db, 'SELECT COUNT(*) c FROM items'), 0);
   assert.equal(count(db, "SELECT COUNT(*) c FROM progress_entries WHERE ref_id='gone'"), 0);
   assert.equal(count(db, "SELECT COUNT(*) c FROM attachments WHERE ref_id='gone'"), 0);
@@ -78,7 +78,8 @@ test('|P|>=2, Anker-ID gehoert einer eigenstaendigen Zeile: neuer Anker, deren D
   H.topic(db, 'p2', 'm2', { item_id: 'i1' });
   H.progress(db, 'e', 'stale');
   assert.equal(purge(db).reanchored, 1);
-  assert.notEqual(row(db, 'items', 'i1').anchor_ref_id, 'stale');
+  assert.ok(['p1', 'p2'].includes(row(db, 'items', 'i1').anchor_ref_id));
+  assert.equal(count(db, "SELECT COUNT(*) c FROM topics WHERE item_id='i1'"), 2);
   assert.equal(count(db, "SELECT COUNT(*) c FROM progress_entries WHERE ref_id='stale'"), 1);
 });
 
@@ -100,7 +101,7 @@ test('alle Ablagen archiviert: Anker bleibt unveraendert', () => {
   H.item(db, 'i1', 'u1', 'topic', 'p1');
   H.topic(db, 'p1', 'm1', { item_id: 'i1' });
   H.topic(db, 'p2', 'm2', { item_id: 'i1' });
-  assert.deepEqual(purge(db), { dissolved: 0, reanchored: 0, cleared: 0, deleted: 0 });
+  assert.deepEqual(purge(db), { dissolved: 0, reanchored: 0, cleared: 0, deleted: 0, storedFiles: [] });
   assert.equal(row(db, 'items', 'i1').anchor_ref_id, 'p1');
 });
 
@@ -127,7 +128,7 @@ test('gesundes Item und Zweitlauf: No-Op', () => {
   H.todo(db, 'd1', 'u1', { item_id: 'i1' });
   H.progress(db, 'e', 'p1');
   const snap = H.snapshot(db);
-  assert.deepEqual(purge(db), { dissolved: 0, reanchored: 0, cleared: 0, deleted: 0 });
+  assert.deepEqual(purge(db), { dissolved: 0, reanchored: 0, cleared: 0, deleted: 0, storedFiles: [] });
   assert.equal(H.snapshot(db), snap);
 });
 
@@ -188,4 +189,23 @@ test('childOps ist Pflicht', () => {
   const db = base();
   assert.throws(() => purgeLinksOrphans(db, {}), TypeError);
   assert.throws(() => repairAfterRestore(db, {}), TypeError);
+});
+
+test('repairAfterRestore schreibt den links_migrations-Eintrag und liefert storedFiles', () => {
+  const db = base();
+  H.item(db, 'i1', 'u1', 'topic', 'gone');
+  H.attach(db, 'a', 'gone', 'rest.bin');
+  const res = repairAfterRestore(db, { childOps: H.makeChildOps(), now: () => new Date('2026-05-01T00:00:00Z') });
+  assert.deepEqual(res.storedFiles, ['rest.bin']);
+  assert.equal(res.deleted, 1);
+  assert.equal(count(db, 'SELECT COUNT(*) c FROM links_migrations WHERE version = 1'), 1);
+});
+
+test('purgeLinksOrphans: injizierbares now fuer items.updated_at beim Neu-Ankern', () => {
+  const db = base();
+  H.item(db, 'i1', 'u1', 'topic', 'gone');
+  H.topic(db, 'p1', 'm1', { item_id: 'i1' });
+  H.topic(db, 'p2', 'm2', { item_id: 'i1' });
+  purgeLinksOrphans(db, { childOps: H.makeChildOps(), now: () => new Date('2030-01-02T03:04:05Z') });
+  assert.equal(row(db, 'items', 'i1').updated_at, '2030-01-02T03:04:05.000Z');
 });

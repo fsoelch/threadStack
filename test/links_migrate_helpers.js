@@ -1,8 +1,8 @@
 'use strict';
 // Gemeinsame Test-Helfer fuer links_migration/links_repair/links_migration_legacy_client (Paket B2).
-// Kein Testfile (kein *.test.js). childOps: Stub gemaess Schnittstelle 10; mit
-// LINKS_REAL_CHILDOPS=1 wird stattdessen das echte createChildDataOps (B1) verwendet,
-// sobald lib/links/child-data.js existiert - die Tests selbst bleiben unveraendert.
+// Kein Testfile (kein *.test.js). childOps: automatisch das echte createChildDataOps (B1),
+// sobald vorhanden und vollstaendig verdrahtbar; sonst Stub gemaess Schnittstelle 10.
+// Die Tests selbst bleiben unveraendert. Der Stub dient zusaetzlich der Fehlerinjektion.
 const fs = require('fs');
 const path = require('path');
 const Database = require('better-sqlite3');
@@ -60,17 +60,30 @@ function stubChildOps(calls = []) {
   };
 }
 
-function makeChildOps(calls) {
-  if (process.env.LINKS_REAL_CHILDOPS === '1' && fs.existsSync(path.join(__dirname, '../lib/links/child-data.js'))) {
+// Echtes createChildDataOps (B1), sobald lib/links/child-data.js existiert UND die DI-Module
+// (B3/B4) die benoetigten Funktionen liefern; sonst Stub (Fehlerinjektion ueberschreibt Methoden des Ergebnisses).
+function tryRealChildOps() {
+  if (!fs.existsSync(path.join(__dirname, '../lib/links/child-data.js'))) return null;
+  try {
     const { createChildDataOps } = require('../lib/links/child-data');
-    return createChildDataOps({
+    const deps = {
       progress: require('../lib/progress'),
       assignments: require('../lib/contacts/assignments'),
       summaries: require('../lib/summaries'),
       momentum: require('../lib/momentum'),
-    });
+    };
+    const needed = [['progress', 'mergeRef'], ['progress', 'deleteForRefs'], ['assignments', 'moveAssignments'],
+      ['assignments', 'copyAssignments'], ['assignments', 'deleteForRefs'], ['summaries', 'deleteForRefs'],
+      ['momentum', 'transferCompletion']];
+    if (needed.some(([m, fn]) => typeof deps[m][fn] !== 'function')) return null;
+    return createChildDataOps(deps);
+  } catch (_) {
+    return null;
   }
-  return stubChildOps(calls);
+}
+
+function makeChildOps(calls) {
+  return tryRealChildOps() || stubChildOps(calls);
 }
 
 const meeting = (db, id, user, sort = 0, created = '2026-01-01') =>

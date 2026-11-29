@@ -278,3 +278,111 @@ test('Migration loggt nichts mit Inhalten (stats_json nur Zaehler)', () => {
   assert.ok(!s.includes('GEHEIM'));
   assert.deepEqual(Object.keys(JSON.parse(s)).sort(), ['demotedDuplicates', 'groupsMerged', 'todoPlacementsCreated']);
 });
+
+// --- Nachbesserung: I5 mit todos-Zeile als Anker-Kandidat -------------------------------------
+const { purgeLinksOrphans, migrateLegacyLinks } = require('../lib/links/migrate');
+const expectCleanRepair = (db) => {
+  const r = purgeLinksOrphans(db, { childOps: H.makeChildOps() });
+  assert.deepEqual(r, { dissolved: 0, reanchored: 0, cleared: 0, deleted: 0, storedFiles: [] });
+};
+
+test('Einzel-is_todo im archivierten Meeting: Anker ist die todos-Zeile, Daten + completed_at dort', () => {
+  const db = H.mkDb();
+  H.meeting(db, 'm1', 'u1'); H.archive(db, 'm1');
+  H.topic(db, 'p1', 'm1', { is_todo: 1, done: 1, completed_at: '2026-04-01T00:00:00Z' });
+  H.progress(db, 'e', 'p1');
+  run(db);
+  const td = db.prepare('SELECT * FROM todos').get();
+  const it = db.prepare('SELECT * FROM items').get();
+  assert.deepEqual([it.anchor_ref_type, it.anchor_ref_id], ['todo', td.id]);
+  assert.equal(td.completed_at, '2026-04-01T00:00:00Z');
+  assert.equal(row(db, 'topics', 'p1').completed_at, '');
+  assert.equal(count(db, "SELECT COUNT(*) c FROM progress_entries WHERE ref_type='todo' AND ref_id=?", td.id), 1);
+  assert.equal(count(db, "SELECT COUNT(*) c FROM progress_entries WHERE ref_id='p1'"), 0);
+  expectCleanRepair(db);
+});
+
+test('Gruppe komplett archiviert + is_todo: Anker ist die todos-Zeile, alle Themen-Daten dort vereinigt', () => {
+  const db = H.mkDb();
+  H.meeting(db, 'm1', 'u1'); H.meeting(db, 'm2', 'u1', 1); H.archive(db, 'm1'); H.archive(db, 'm2');
+  H.topic(db, 'p1', 'm1', { group_id: 'g', created_at: '1', is_todo: 1 });
+  H.topic(db, 'p2', 'm2', { group_id: 'g', created_at: '2' });
+  H.progress(db, 'e1', 'p1'); H.progress(db, 'e2', 'p2');
+  run(db);
+  const td = db.prepare("SELECT * FROM todos WHERE item_id='g'").get();
+  assert.deepEqual([row(db, 'items', 'g').anchor_ref_type, row(db, 'items', 'g').anchor_ref_id], ['todo', td.id]);
+  assert.equal(count(db, "SELECT COUNT(*) c FROM progress_entries WHERE ref_type='todo' AND ref_id=?", td.id), 2);
+  expectCleanRepair(db);
+});
+
+test('Einzel-is_todo in aktivem Meeting: Anker bleibt das Thema (Gleichstand created_at -> Thema zuerst)', () => {
+  const db = H.mkDb();
+  H.meeting(db, 'm1', 'u1');
+  H.topic(db, 'p1', 'm1', { is_todo: 1 });
+  run(db);
+  const it = db.prepare('SELECT * FROM items').get();
+  assert.deepEqual([it.anchor_ref_type, it.anchor_ref_id], ['topic', 'p1']);
+  expectCleanRepair(db);
+});
+
+test('nach der Migration meldet purgeLinksOrphans in gemischten Fixtures nur Nullen', () => {
+  const db = H.mkDb();
+  H.meeting(db, 'm1', 'u1'); H.meeting(db, 'm2', 'u1', 1); H.meeting(db, 'm3', 'u1', 2); H.archive(db, 'm1');
+  H.topic(db, 'a1', 'm1', { group_id: 'g1', created_at: '1', done: 1 });
+  H.topic(db, 'a2', 'm2', { group_id: 'g1', created_at: '2' });
+  H.topic(db, 'a3', 'm3', { group_id: 'g1', created_at: '3', is_todo: 1 });
+  H.topic(db, 'b1', 'm1', { is_todo: 1, created_at: '4' });
+  H.topic(db, 'b2', 'm2', { is_todo: 1, created_at: '5' });
+  H.topic(db, 'c1', 'm2', { group_id: 'g2', created_at: '6' });
+  H.topic(db, 'c2', 'm2', { group_id: 'g2', created_at: '7' });
+  H.progress(db, 'e', 'a1'); H.progress(db, 'f', 'c2');
+  run(db);
+  expectCleanRepair(db);
+});
+
+test('abgestuftes Duplikat mit is_todo verliert is_todo, wenn die Gruppe schon eine Todo-Ablage erhaelt', () => {
+  const db = H.mkDb();
+  H.meeting(db, 'm1', 'u1'); H.meeting(db, 'm2', 'u1', 1);
+  H.topic(db, 'p1', 'm1', { group_id: 'g', created_at: '1', is_todo: 1 });
+  H.topic(db, 'p1b', 'm1', { group_id: 'g', created_at: '2', is_todo: 1 });
+  H.topic(db, 'p2', 'm2', { group_id: 'g', created_at: '3' });
+  assert.equal(run(db).todoPlacementsCreated, 1);
+  assert.equal(count(db, 'SELECT COUNT(*) c FROM todos'), 1);
+  assert.equal(row(db, 'topics', 'p1b').item_id, null);
+});
+
+test('abgestuftes Duplikat mit is_todo ohne Todo-Ablage der Gruppe bleibt Einzel-is_todo', () => {
+  const db = H.mkDb();
+  H.meeting(db, 'm1', 'u1'); H.meeting(db, 'm2', 'u1', 1);
+  H.topic(db, 'p1', 'm1', { group_id: 'g', created_at: '1' });
+  H.topic(db, 'p1b', 'm1', { group_id: 'g', created_at: '2', is_todo: 1 });
+  H.topic(db, 'p2', 'm2', { group_id: 'g', created_at: '3' });
+  assert.equal(run(db).todoPlacementsCreated, 1);
+  assert.ok(row(db, 'topics', 'p1b').item_id);
+  assert.notEqual(row(db, 'topics', 'p1b').item_id, 'g');
+});
+
+test('is_private: ein privates Mitglied macht das Item (alle Ablagen inkl. todos-Zeile) privat', () => {
+  const db = H.mkDb();
+  H.meeting(db, 'm1', 'u1'); H.meeting(db, 'm2', 'u1', 1);
+  H.topic(db, 'p1', 'm1', { group_id: 'g', created_at: '1', is_todo: 1 });
+  H.topic(db, 'p2', 'm2', { group_id: 'g', created_at: '2' });
+  db.prepare("UPDATE topics SET is_private = 1 WHERE id = 'p2'").run();
+  run(db);
+  assert.equal(row(db, 'topics', 'p1').is_private, 1);
+  assert.equal(row(db, 'topics', 'p2').is_private, 1);
+  assert.equal(db.prepare("SELECT is_private p FROM todos WHERE item_id='g'").get().p, 1);
+});
+
+test('migrateLegacyLinks ist verschachtelbar (aeussere Transaktion rollt die Migration mit zurueck)', () => {
+  const db = H.mkDb();
+  H.meeting(db, 'm1', 'u1'); H.meeting(db, 'm2', 'u1', 1);
+  H.topic(db, 'p1', 'm1', { group_id: 'g', created_at: '1' });
+  H.topic(db, 'p2', 'm2', { group_id: 'g', created_at: '2' });
+  const snap = H.snapshot(db);
+  assert.throws(() => db.transaction(() => {
+    migrateLegacyLinks(db, { childOps: H.makeChildOps(), now: () => NOW });
+    throw new Error('outer');
+  })(), /outer/);
+  assert.equal(H.snapshot(db), snap);
+});
