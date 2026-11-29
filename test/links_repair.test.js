@@ -28,11 +28,15 @@ test('|P|=0, Anker-ID gehoert einer eigenstaendigen Zeile: Kind-Daten bleiben', 
   const db = base();
   H.topic(db, 'p1', 'm1', {});
   H.item(db, 'i1', 'u1', 'topic', 'p1');
-  H.progress(db, 'e', 'p1');
+  H.progress(db, 'e', 'p1'); H.attach(db, 'a', 'p1', 'keep.bin'); H.themeLink(db, 'tl', 't1', 'p1');
   const calls = [];
-  assert.equal(purge(db, calls).deleted, 1);
+  const res = purgeLinksOrphans(db, { childOps: H.stubChildOps(calls) }); // Stub explizit: calls werden aufgezeichnet
+  assert.equal(res.deleted, 1);
+  assert.deepEqual(res.storedFiles, []);
   assert.equal(count(db, 'SELECT COUNT(*) c FROM items'), 0);
   assert.equal(count(db, "SELECT COUNT(*) c FROM progress_entries WHERE ref_id='p1'"), 1);
+  assert.equal(count(db, "SELECT COUNT(*) c FROM attachments WHERE ref_id='p1'"), 1);
+  assert.equal(count(db, "SELECT COUNT(*) c FROM theme_links WHERE ref_id='p1'"), 1);
   assert.ok(!calls.some((c) => c[0] === 'deleteAll'));
 });
 
@@ -78,7 +82,7 @@ test('|P|>=2, Anker-ID gehoert einer eigenstaendigen Zeile: neuer Anker, deren D
   H.topic(db, 'p2', 'm2', { item_id: 'i1' });
   H.progress(db, 'e', 'stale');
   assert.equal(purge(db).reanchored, 1);
-  assert.ok(['p1', 'p2'].includes(row(db, 'items', 'i1').anchor_ref_id));
+  assert.equal(row(db, 'items', 'i1').anchor_ref_id, 'p1'); // aeltestes created_at (Default) bei Gleichstand: kleinste id
   assert.equal(count(db, "SELECT COUNT(*) c FROM topics WHERE item_id='i1'"), 2);
   assert.equal(count(db, "SELECT COUNT(*) c FROM progress_entries WHERE ref_id='stale'"), 1);
 });

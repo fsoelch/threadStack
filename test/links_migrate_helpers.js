@@ -44,6 +44,13 @@ function stubChildOps(calls = []) {
       db.prepare('UPDATE attachments SET ref_type=?, ref_id=? WHERE ref_type=? AND ref_id=?').run(...t, ...f);
       db.prepare('UPDATE stack_frames SET ref_type=?, ref_id=? WHERE ref_type=? AND ref_id=?').run(...t, ...f);
       db.prepare('DELETE FROM ai_artifacts WHERE ref_type=? AND ref_id=?').run(...f);
+      // wie momentum.transferCompletion: nicht-leeres completed_at wandert von -> nach (ueberschreibt das Ziel)
+      const tbl = (r) => (r.refType === 'todo' ? 'todos' : 'topics');
+      const src = db.prepare(`SELECT completed_at c FROM ${tbl(from)} WHERE id=?`).get(from.refId);
+      if (src && src.c) {
+        db.prepare(`UPDATE ${tbl(to)} SET completed_at=? WHERE id=?`).run(src.c, to.refId);
+        db.prepare(`UPDATE ${tbl(from)} SET completed_at='' WHERE id=?`).run(from.refId);
+      }
     },
     deleteAll(db, userId, refs) {
       calls.push(['deleteAll', ...refs.map((r) => r.refId)]);
@@ -64,22 +71,23 @@ function stubChildOps(calls = []) {
 // (B3/B4) die benoetigten Funktionen liefern; sonst Stub (Fehlerinjektion ueberschreibt Methoden des Ergebnisses).
 function tryRealChildOps() {
   if (!fs.existsSync(path.join(__dirname, '../lib/links/child-data.js'))) return null;
-  try {
-    const { createChildDataOps } = require('../lib/links/child-data');
-    const deps = {
-      progress: require('../lib/progress'),
-      assignments: require('../lib/contacts/assignments'),
-      summaries: require('../lib/summaries'),
-      momentum: require('../lib/momentum'),
-    };
-    const needed = [['progress', 'mergeRef'], ['progress', 'deleteForRefs'], ['assignments', 'moveAssignments'],
-      ['assignments', 'copyAssignments'], ['assignments', 'deleteForRefs'], ['summaries', 'deleteForRefs'],
-      ['momentum', 'transferCompletion']];
-    if (needed.some(([m, fn]) => typeof deps[m][fn] !== 'function')) return null;
-    return createChildDataOps(deps);
-  } catch (_) {
+  // Kein try/catch: existiert child-data.js, muss ein Defekt laut fehlschlagen.
+  const { createChildDataOps } = require('../lib/links/child-data');
+  const deps = {
+    progress: require('../lib/progress'),
+    assignments: require('../lib/contacts/assignments'),
+    summaries: require('../lib/summaries'),
+    momentum: require('../lib/momentum'),
+  };
+  const needed = [['progress', 'mergeRef'], ['progress', 'deleteForRefs'], ['assignments', 'moveAssignments'],
+    ['assignments', 'copyAssignments'], ['assignments', 'deleteForRefs'], ['summaries', 'deleteForRefs'],
+    ['momentum', 'transferCompletion']];
+  const missing = needed.filter(([m, fn]) => typeof deps[m][fn] !== 'function').map(([m, fn]) => `${m}.${fn}`);
+  if (missing.length) {
+    console.warn(`[links-test] childOps-Stub statt createChildDataOps, fehlende DI-Funktionen: ${missing.join(', ')}`);
     return null;
   }
+  return createChildDataOps(deps);
 }
 
 function makeChildOps(calls) {

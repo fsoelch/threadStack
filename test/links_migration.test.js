@@ -386,3 +386,40 @@ test('migrateLegacyLinks ist verschachtelbar (aeussere Transaktion rollt die Mig
   })(), /outer/);
   assert.equal(H.snapshot(db), snap);
 });
+
+// Der Stub uebertraegt completed_at in retarget wie momentum.transferCompletion (ueberschreibt das Ziel).
+test('todos-Anker: offenes is_todo-Mitglied + erledigtes Mitglied (alles archiviert) -> todos.completed_at bleibt leer', () => {
+  const db = H.mkDb();
+  H.meeting(db, 'm1', 'u1'); H.meeting(db, 'm2', 'u1', 1); H.archive(db, 'm1'); H.archive(db, 'm2');
+  H.topic(db, 'p1', 'm1', { group_id: 'g', created_at: '1', is_todo: 1, done: 0 });
+  H.topic(db, 'p2', 'm2', { group_id: 'g', created_at: '2', done: 1, completed_at: '2026-04-05T00:00:00Z' });
+  run(db);
+  assert.equal(row(db, 'items', 'g').anchor_ref_type, 'todo');
+  assert.equal(db.prepare("SELECT completed_at c FROM todos WHERE item_id='g'").get().c, '');
+  assert.equal(row(db, 'topics', 'p2').completed_at, '');
+  expectCleanRepair(db);
+});
+
+test('todos-Anker, alle erledigt: completed_at = Maximum aus den Themen', () => {
+  const db = H.mkDb();
+  H.meeting(db, 'm1', 'u1'); H.meeting(db, 'm2', 'u1', 1); H.archive(db, 'm1'); H.archive(db, 'm2');
+  H.topic(db, 'p1', 'm1', { group_id: 'g', created_at: '1', is_todo: 1, done: 1, completed_at: '2026-04-01T00:00:00Z' });
+  H.topic(db, 'p2', 'm2', { group_id: 'g', created_at: '2', done: 1, completed_at: '2026-04-05T00:00:00Z' });
+  run(db);
+  assert.equal(db.prepare("SELECT completed_at c FROM todos WHERE item_id='g'").get().c, '2026-04-05T00:00:00Z');
+  assert.equal(row(db, 'topics', 'p1').completed_at, '');
+  assert.equal(row(db, 'topics', 'p2').completed_at, '');
+});
+
+test('Anker-Reihenfolge: aktives Thema > todos-Zeile > archiviertes Thema (aelteres archiviertes is_todo-Mitglied)', () => {
+  const db = H.mkDb();
+  H.meeting(db, 'm1', 'u1'); H.meeting(db, 'm2', 'u1', 1); H.archive(db, 'm1');
+  H.topic(db, 'p1', 'm1', { group_id: 'g', created_at: '1', is_todo: 1 });
+  H.topic(db, 'p2', 'm2', { group_id: 'g', created_at: '2' });
+  H.progress(db, 'e', 'p1');
+  run(db);
+  const it = row(db, 'items', 'g');
+  assert.deepEqual([it.anchor_ref_type, it.anchor_ref_id], ['topic', 'p2']);
+  assert.equal(count(db, "SELECT COUNT(*) c FROM progress_entries WHERE ref_id='p2'"), 1);
+  expectCleanRepair(db);
+});
