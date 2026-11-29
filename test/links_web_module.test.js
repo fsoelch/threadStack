@@ -192,3 +192,40 @@ test('Fehlertexte: INVALID_*/unbekannt -> allgemeiner Text der Aktion, ohne Code
   assert.ok(L.errorText('X', { action: '__proto__' }).startsWith('Verlinken war nicht'));
   assert.ok(!/INVALID|SQL|undefined/.test(L.errorText('INVALID_SCOPE')));
 });
+
+test('notificationKey: ungueltiges linked-linkInfo (leere placements) -> refType:id', () => {
+  assert.strictEqual(L.notificationKey({ id: 't', linkInfo: { id: 'X', linked: true, placements: [] } }, 'topic'), 'topic:t');
+});
+
+test('alsoInEntries: clickable/openArchive/ariaLabel/color/Fallback-Label', () => {
+  const li = info([
+    CUR(),
+    OTH({ refId: 'a', meetingId: null, meetingTitle: null, archived: true }),
+    pl({ refType: 'todo', refId: 't1', location: 'todos', meetingId: null, meetingTitle: null, meetingColor: '#fff000' }),
+    OTH({ refId: 'c', meetingId: null, meetingTitle: 'C' }),
+    OTH({ refId: 'd', meetingId: 'mD', meetingTitle: 'D' }),
+    OTH({ refId: 'e', meetingId: 'mE', meetingTitle: 'E', archived: true })
+  ]);
+  const e = L.alsoInEntries(li);
+  assert.strictEqual(e[0].label, 'Meeting');
+  assert.strictEqual(e[0].nav.openArchive, false);
+  assert.strictEqual(e[0].nav.clickable, false);
+  assert.ok(!e[0].ariaLabel.includes('\u00d6ffnen'));
+  assert.strictEqual(e[1].color, null);
+  assert.strictEqual(e[1].nav.clickable, true);
+  assert.ok(e[1].ariaLabel.endsWith('. \u00d6ffnen'));
+  assert.strictEqual(e[2].nav.clickable, false);
+  assert.strictEqual(e[3].nav.clickable, true);
+  assert.strictEqual(e[3].nav.openArchive, false);
+  assert.strictEqual(e[4].nav.openArchive, true);
+  assert.strictEqual(e[4].nav.clickable, true);
+  // Ablage ohne refId wird verworfen
+  const e2 = L.alsoInEntries(info([CUR(), OTH({ refId: '' }), OTH({ refId: 'ok', meetingId: 'mZ' })]));
+  assert.strictEqual(e2.length, 1);
+});
+
+test('TEXTS-Konstanten', () => {
+  assert.strictEqual(L.TEXTS.allPlacesTaken, 'Bereits an allen Stellen vorhanden.');
+  assert.ok(L.TEXTS.offlineGate.startsWith('Offline nicht m\u00f6glich.'));
+  assert.ok(L.TEXTS.notSynced.startsWith('Noch nicht synchronisiert.'));
+});

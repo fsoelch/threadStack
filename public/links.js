@@ -13,7 +13,10 @@
  * ein eigenstaendiges Item (linked=false, keine Abfragen, keine "Auch in"-Eintraege).
  *
  * REGELN (muessen 1:1 in Swift LinkLogic.swift, Paket I1, umgesetzt werden):
- *  - "verknuepft" = linkInfo.linked === true UND placements.length >= 2;
+ *  - Ungueltige Ablagen werden verworfen: kein Objekt, location nicht
+ *    meeting|todos, oder refId fehlt/leer.
+ *  - "verknuepft" = linkInfo.linked === true UND >= 2 gueltige Ablagen
+ *    (location meeting|todos) UND eine Ablage mit isCurrent === true;
  *    sonst eigenstaendig. "aktuell" = Ablage mit isCurrent === true;
  *    "andere" = alle ausser der aktuellen; "aktiv" = archived !== true.
  *  - needsDoneScopePrompt (Erledigen): verknuepft UND mindestens eine ANDERE
@@ -24,18 +27,23 @@
  *    Geschwistern).
  *  - canUnlink (Verknuepfung loesen): verknuepft UND aktuelle Ablage nicht archiviert.
  *  - alsoInEntries: alle ANDEREN Ablagen in der Reihenfolge des Servers;
+ *    Eintrag = {label, statusText, archived, done, color, ariaLabel, nav};
  *    label = meetingTitle (Fallback "Meeting") bzw. "Meine ToDos";
  *    statusText = "" | "erledigt" | "Archiv" | "erledigt · Archiv";
+ *    color = meetingColor bzw. null bei Meine ToDos;
+ *    archived (oben) = Anzeige; nav = Navigation:
  *    nav = {kind:'meeting'|'todos', refType, refId, meetingId, archived,
- *           openArchive:(archived && meetingId vorhanden), clickable};
+ *           openArchive:(archived && meetingId vorhanden),
+ *           clickable:(todos ? refId vorhanden : meetingId vorhanden)};
  *    onlyHereDone-Badge der aktuellen Karte: onlyHereDone(linkInfo) =
  *    aktuelle Ablage done UND linkInfo.allDone === false (verknuepft).
- *  - deleteDialogFacts: count = placements.length (eigenstaendig: 1),
- *    archivedCount = Anzahl Ablagen mit archived === true.
+ *  - deleteDialogFacts: count = Anzahl gueltiger Ablagen (eigenstaendig: 1),
+ *    archivedCount = Anzahl gueltiger Ablagen mit archived === true.
  *  - availableTargets: aktive (nicht archivierte) Meetings, in denen das Item
  *    noch keine Ablage hat, plus "Meine ToDos" gdw. keine Ablage mit
  *    location==='todos'.
- *  - notificationKey: linkInfo.id (nicht leerer String) sonst `${refType}:${id}`.
+ *  - notificationKey: linkInfo.id, wenn das Item verknuepft ist (siehe oben,
+ *    normalisiert) und id nicht leer; sonst `${refType}:${id}`.
  *  - Fehlertexte: je API-Code (errorInfo), keine technischen Details.
  */
 (function (root) {
@@ -53,9 +61,10 @@
     if (!isObj(p)) return null;
     var location = p.location === 'todos' ? 'todos' : (p.location === 'meeting' ? 'meeting' : null);
     if (!location) return null;
+    if (p.refId == null || String(p.refId) === '') return null;
     return {
       refType: typeof p.refType === 'string' ? p.refType : (location === 'todos' ? 'todo' : 'topic'),
-      refId: p.refId == null ? '' : String(p.refId),
+      refId: String(p.refId),
       location: location,
       meetingId: typeof p.meetingId === 'string' && p.meetingId ? p.meetingId : null,
       meetingTitle: typeof p.meetingTitle === 'string' ? p.meetingTitle : null,
@@ -80,23 +89,13 @@
       if (placements[j].isCurrent) { current = placements[j]; break; }
     }
     var linked = linkInfo.linked === true && placements.length >= 2 && current !== null;
-    if (!linked) {
-      return {
-        linked: false,
-        id: null,
-        allDone: linkInfo.allDone === true,
-        placements: placements,
-        current: current,
-        others: []
-      };
-    }
     return {
-      linked: true,
-      id: typeof linkInfo.id === 'string' && linkInfo.id ? linkInfo.id : null,
+      linked: linked,
+      id: linked && typeof linkInfo.id === 'string' && linkInfo.id ? linkInfo.id : null,
       allDone: linkInfo.allDone === true,
       placements: placements,
       current: current,
-      others: placements.filter(function (p) { return p !== current; })
+      others: linked ? placements.filter(function (p) { return p !== current; }) : []
     };
   }
 
@@ -145,7 +144,7 @@
       var label = isTodos ? TODOS_LABEL : (p.meetingTitle || 'Meeting');
       var statusText = statusTextOf(p);
       var openArchive = p.archived && !!p.meetingId;
-      var clickable = isTodos ? !!p.refId : (p.archived ? openArchive : !!p.meetingId);
+      var clickable = isTodos ? !!p.refId : !!p.meetingId;
       return {
         label: label,
         statusText: statusText,
@@ -211,8 +210,8 @@
   // ---- Benachrichtigungs-Dedupe ---------------------------------------------
 
   function notificationKey(obj, refType) {
-    var li = isObj(obj) ? obj.linkInfo : null;
-    if (isObj(li) && li.linked === true && typeof li.id === 'string' && li.id) return li.id;
+    var n = normalize(isObj(obj) ? obj.linkInfo : null);
+    if (n.linked && n.id) return n.id;
     var id = isObj(obj) && obj.id != null ? String(obj.id) : '';
     return String(refType) + ':' + id;
   }
@@ -282,7 +281,14 @@
     return errorInfo(code, ctx).text;
   }
 
+  var TEXTS = {
+    allPlacesTaken: 'Bereits an allen Stellen vorhanden.',
+    offlineGate: 'Offline nicht m\u00f6glich. Verlinken, Erledigen und L\u00f6schen brauchen eine Verbindung.',
+    notSynced: 'Noch nicht synchronisiert. Verlinken ist m\u00f6glich, sobald das Item hochgeladen wurde.'
+  };
+
   var api = {
+    TEXTS: TEXTS,
     availableTargets: availableTargets,
     needsDoneScopePrompt: needsDoneScopePrompt,
     needsReopenScopePrompt: needsReopenScopePrompt,
