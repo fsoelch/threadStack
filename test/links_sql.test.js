@@ -27,6 +27,12 @@ test('Alias-Validierung: ungueltige Aliase werfen TypeError', () => {
   assert.throws(() => itemOpenSql('t', 'meeting'), TypeError);
   assert.throws(() => itemOpenSql('t'), TypeError);
   assert.doesNotThrow(() => canonicalTopicSql('_t1'));
+  // Reservierte interne Aliase (Shadowing-Schutz)
+  assert.throws(() => canonicalTopicSql('li'), TypeError);
+  assert.throws(() => canonicalTodoSql('li'), TypeError);
+  assert.throws(() => itemOpenSql('_lk_t', 'topic'), TypeError);
+  assert.throws(() => itemOpenSql('_lk_o', 'todo'), TypeError);
+  assert.throws(() => itemOpenSql('_lk_a', 'todo'), TypeError);
 });
 
 test('canonicalTopicSql entspricht der Referenz-Implementierung', () => {
@@ -102,7 +108,7 @@ test('itemOpenSql ist aequivalent zu itemDoneOf fuer alle Archiv-/Done-Kombinati
         if (!topicIds.length) db.prepare("UPDATE items SET anchor_ref_type='todo' WHERE id=?").run(itemId);
         for (const [pid, mid, d] of topicIds) insTopic.run(pid, mid, itemId, d);
         if (todo !== null) insTodo.run(`d${n}`, itemId, todo);
-        expectations.push({ itemId, done: itemDoneOf(placements), anyTopic: topicIds[0]?.[0], todoId: todo !== null ? `d${n}` : null });
+        expectations.push({ itemId, done: itemDoneOf(placements), ids: [...topicIds.map((x) => x[0]), ...(todo !== null ? [`d${n}`] : [])] });
         combos++;
       }
     }
@@ -113,13 +119,13 @@ test('itemOpenSql ist aequivalent zu itemDoneOf fuer alle Archiv-/Done-Kombinati
   const openTodo = db.prepare(`SELECT d.id, ${itemOpenSql('d', 'todo')} AS open FROM todos d WHERE d.item_id IS NOT NULL`).all();
   const openById = new Map([...openTopic, ...openTodo].map((r) => [r.id, r.open]));
   for (const e of expectations) {
-    for (const id of [e.anyTopic, e.todoId].filter(Boolean)) {
+    for (const id of e.ids) { // ALLE Ablagen des Items liefern denselben Wert
       assert.equal(openById.get(id), e.done ? 0 : 1, `Item ${e.itemId} via ${id}`);
     }
   }
 });
 
-test('itemOpenSql: eigenstaendig -> offen gdw. done = 0; alle Ablagen einer Kombination liefern gleichen Wert', () => {
+test('itemOpenSql: eigenstaendig -> offen gdw. done = 0', () => {
   const db = mkDb();
   db.prepare("INSERT INTO meetings(id,user_id,title,created_at) VALUES ('m','u','A','t')").run();
   db.prepare("INSERT INTO topics(id,meeting_id,title,created_at,done) VALUES ('a','m','x','t',0),('b','m','x','t',1)").run();

@@ -211,30 +211,53 @@ test('placementsOf: gleiche Form ohne isCurrent, nutzergebunden', () => {
 });
 
 function seedMany(db, n) {
-  meeting(db, 'mm', 'u1', 'M', '#123456', 0, '1');
+  // Je Item: Ablage in eigenem Meeting ma_i plus (gerade i) Topic in mb_i bzw. (ungerade i) Todo.
   const refs = [];
   for (let i = 0; i < n; i++) {
-    meeting(db, `m_${i}`, 'u1', `M${i}`, '#123456', i + 1, '1');
-    const itemId = `it${i}`;
+    meeting(db, `ma_${i}`, 'u1', `A${i}`, '#123456', i, '1');
+    meeting(db, `mb_${i}`, 'u1', `B${i}`, '#123456', i, '2');
+    item(db, `it${i}`, 'u1', 'topic', `pa${i}`);
+    topic(db, `pa${i}`, `ma_${i}`, `it${i}`);
     if (i % 2 === 0) {
-      item(db, itemId, 'u1', 'topic', `pa${i}`);
-      topic(db, `pa${i}`, 'mm', null); // Platzhalter, wird unten ersetzt
-      db.prepare('UPDATE topics SET item_id=? WHERE id=?').run(itemId, `pa${i}`);
-      // zweite Ablage im eigenen Meeting
-      topic(db, `pb${i}`, `m_${i}`, itemId);
+      topic(db, `pb${i}`, `mb_${i}`, `it${i}`);
       refs.push({ refType: 'topic', refId: `pb${i}` });
     } else {
-      item(db, itemId, 'u1', 'todo', `d${i}`);
-      todo(db, `d${i}`, 'u1', itemId);
-      topic(db, `pb${i}`, `m_${i}`, itemId);
+      todo(db, `d${i}`, 'u1', `it${i}`);
       refs.push({ refType: 'todo', refId: `d${i}` });
     }
   }
   return refs;
 }
 
+test('dangling item_id ohne items-Zeile: Ref unveraendert, LinkInfo nicht verknuepft', () => {
+  const db = mkDb();
+  db.pragma('foreign_keys = OFF');
+  meeting(db, 'm1', 'u1', 'A', '#111111', 0, '1');
+  topic(db, 'p1', 'm1', 'weg');
+  assert.deepEqual(canonicalRef(db, { refType: 'topic', refId: 'p1' }), { refType: 'topic', refId: 'p1' });
+  const li = linkInfoFor(db, 'u1', [{ refType: 'topic', refId: 'p1' }]).get('topic:p1');
+  assert.equal(li.id, 'weg');
+  assert.equal(li.linked, false);
+  assert.equal(li.placements.length, 1);
+  assert.equal(li.placements[0].isCurrent, true);
+});
+
+test('Sortierung: gleiche sort_order -> meetings.created_at, dann refId', () => {
+  const db = mkDb();
+  meeting(db, 'm1', 'u1', 'Neu', '#111111', 5, '2025-03');
+  meeting(db, 'm2', 'u1', 'Alt', '#222222', 5, '2025-01');
+  meeting(db, 'm3', 'u1', 'Mitte', '#333333', 5, '2025-02');
+  item(db, 'i1', 'u1', 'topic', 'p1');
+  topic(db, 'p1', 'm1', 'i1');
+  topic(db, 'p2', 'm2', 'i1');
+  topic(db, 'p3', 'm3', 'i1');
+  const ids = placementsOf(db, 'u1', 'i1').map((p) => p.refId);
+  assert.deepEqual(ids, ['p2', 'p3', 'p1']);
+  const li = linkInfoFor(db, 'u1', [{ refType: 'topic', refId: 'p1' }]).get('topic:p1');
+  assert.deepEqual(li.placements.map((p) => p.refId), ['p1', 'p2', 'p3']);
+});
+
 test('Query-Anzahl von canonicalRefs/linkInfoFor ist bei 200 Refs konstant', () => {
-  // pa-Topics teilen sich Meeting 'mm' -> Unique-Index (item_id, meeting_id) greift nur je Item: ok.
   const small = mkDb();
   const refsSmall = seedMany(small, 4);
   const big = mkDb();
