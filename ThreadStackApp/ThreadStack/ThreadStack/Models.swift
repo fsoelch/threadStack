@@ -80,6 +80,46 @@ struct Topic: Identifiable, Codable, Equatable {
     // dieses Feld nicht — synthesized Codable dekodiert es per decodeIfPresent, bleibt
     // dann einfach nil statt eines Decode-Fehlers.
     var aiSummary: AISummaryPair?
+
+    // Verlinkungskonzept (Paket I1, Schnittstelle 1): additiv. Fälligkeit und Privat-Flag
+    // liegen jetzt auch an Themen; `linkInfo` beschreibt alle Ablageorte des Items.
+    // Alte Server / Offline-Snapshots ohne diese Felder: dueDate/linkInfo = nil,
+    // isPrivate = false (siehe `init(from:)` unten).
+    // Legacy: `groupId` = linkInfo.linked ? linkInfo.id : nil, `isTodo` = immer false;
+    // beide bleiben nur decodierbar und werden von neuer UI nicht mehr verwendet.
+    var dueDate: String?
+    var isPrivate: Bool = false
+    var linkInfo: LinkInfo?
+}
+
+extension Topic {
+    enum CodingKeys: String, CodingKey {
+        case id, meetingId, title, description, done, result, resultDate, groupId, isTodo
+        case snoozedUntil, sortOrder, createdAt, progress, aiSummary, dueDate, isPrivate, linkInfo
+    }
+
+    /// Tolerantes Decoding: `isTodo` und `isPrivate` dürfen fehlen (altes Server-Verhalten,
+    /// ältere Offline-Snapshots), neue Felder sind optional.
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        id = try c.decode(String.self, forKey: .id)
+        meetingId = try c.decodeIfPresent(String.self, forKey: .meetingId)
+        title = try c.decode(String.self, forKey: .title)
+        description = try c.decode(String.self, forKey: .description)
+        done = try c.decode(Bool.self, forKey: .done)
+        result = try c.decode(String.self, forKey: .result)
+        resultDate = try c.decode(String.self, forKey: .resultDate)
+        groupId = try c.decodeIfPresent(String.self, forKey: .groupId)
+        isTodo = try c.decodeIfPresent(Bool.self, forKey: .isTodo) ?? false
+        snoozedUntil = try c.decodeIfPresent(String.self, forKey: .snoozedUntil)
+        sortOrder = try c.decodeIfPresent(Int.self, forKey: .sortOrder)
+        createdAt = try c.decode(String.self, forKey: .createdAt)
+        progress = try c.decodeIfPresent(ProgressSummary.self, forKey: .progress)
+        aiSummary = try c.decodeIfPresent(AISummaryPair.self, forKey: .aiSummary)
+        dueDate = try c.decodeIfPresent(String.self, forKey: .dueDate)
+        isPrivate = try c.decodeIfPresent(Bool.self, forKey: .isPrivate) ?? false
+        linkInfo = try c.decodeIfPresent(LinkInfo.self, forKey: .linkInfo)
+    }
 }
 
 // MARK: - TodoItem
@@ -147,6 +187,10 @@ struct TodoItem: Identifiable, Codable, Equatable {
     // dieses Feld nicht — synthesized Codable dekodiert es per decodeIfPresent, bleibt
     // dann einfach nil statt eines Decode-Fehlers.
     var aiSummary: AISummaryPair?
+
+    // Verlinkungskonzept (Paket I1, Schnittstelle 1): additiv, optional. Fehlt das Feld
+    // (alter Server, Offline-Snapshot), dekodiert synthesized Codable es als nil.
+    var linkInfo: LinkInfo?
 }
 
 enum DueStatus { case none, overdue, today, future }
