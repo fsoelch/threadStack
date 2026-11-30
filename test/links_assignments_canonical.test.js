@@ -108,11 +108,15 @@ test('Guards: ownsRef/isRefReadOnly auf angefragtem Ref; fremder Ref 404; Archiv
   assert.equal((await request(app).post('/api/assignments/topic/tp1').set('x-uid', 'u2').send({ contactId: 'cX' })).status, 404);
 });
 
-test('Defensiv: canonicalRef mit ungueltiger Rueckgabe -> angefragter Ref', async () => {
+test('canonicalRef: ungueltige Rueckgabe oder Wurf -> 500, nichts geschrieben', async () => {
   const db = mkDb(); seed(db);
-  const app = mkApp(db, { canonicalRef: () => ({ refType: 'contact', refId: 'x' }) });
-  assert.equal((await request(app).post('/api/assignments/todo/td1').send({ contactId: 'c1' })).status, 201);
-  assert.deepEqual(anchorAssignments(db, 'todo', 'td1'), ['c1']);
+  for (const bad of [() => ({ refType: 'contact', refId: 'x' }), () => { throw new Error('boom'); }]) {
+    const app = mkApp(db, { canonicalRef: bad });
+    app.use((err, req, res, next) => res.status(500).json({ code: 'INTERNAL_ERROR' })); // eslint-disable-line no-unused-vars
+    const r = await request(app).post('/api/assignments/todo/td1').send({ contactId: 'c1' });
+    assert.equal(r.status, 500);
+  }
+  assert.equal(db.prepare('SELECT COUNT(*) n FROM contact_assignments').get().n, 0);
 });
 
 test('copyAssignments: kopiert mit neuen IDs, INSERT OR IGNORE, Limit, No-Op, Validierung', () => {
@@ -150,7 +154,7 @@ test('listContactAssignments: Status open/done auf Item-Ebene; eigenstaendige It
   assign(db, 'a1', 'u1', 'c1', 'topic', 'tp1');
   todo(db, 'tdS', 'u1', null, 1);
   assign(db, 'a2', 'u1', 'c1', 'todo', 'tdS');
-  const page = (status) => listContactAssignments(db, { uid: 'u1', contactId: 'c1', limit: 20, offset: 0, status });
+  const page = (status) => listContactAssignments(db, { uid: 'u1', contactId: 'c1', limit: 20, offset: 0, status, itemLevel: true });
   let open = page('open');
   assert.deepEqual(open.items.map((i) => i.refId), ['tp1']);
   assert.equal(open.items[0].done, false);
@@ -162,9 +166,24 @@ test('listContactAssignments: Status open/done auf Item-Ebene; eigenstaendige It
   assert.deepEqual(page('open').items, []);
   assert.deepEqual(page('done').items.map((i) => i.refId).sort(), ['tdS', 'tp1']);
   assert.deepEqual(page('all').counts, { open: 0, done: 2 });
+  // Nur die Anker-Zeile des Items erscheint (td1 ist keine Zuordnungs-Zeile)
+  assert.equal(page('all').items.filter((i) => i.refId === 'td1').length, 0);
   // Archivierte Ablage (Meeting m1) zaehlt nicht, wenn eine aktive existiert: td1 offen -> Item offen
   db.prepare("UPDATE todos SET done=0 WHERE id='td1'").run();
   db.prepare("INSERT INTO archive_state(ref_type,ref_id,user_id,archived_at) VALUES ('meeting','m1','u1','t')").run();
   // tp1 archiviert+done, td1 aktiv+offen -> offen
   assert.deepEqual(page('open').items.map((i) => i.refId), ['tp1']);
+});
+
+test('itemLevel Default false: bisheriges Ablage-done; Router-Flag itemLevelStatus aktiviert Item-Ebene', async () => {
+  const db = mkDb(); seed(db);
+  db.prepare("UPDATE topics SET done=1 WHERE id='tp1'").run(); // Anker done, Ablage td1 offen
+  assign(db, 'a1', 'u1', 'c1', 'topic', 'tp1');
+  const q = { uid: 'u1', contactId: 'c1', limit: 20, offset: 0, status: 'open' };
+  assert.deepEqual(listContactAssignments(db, q).items, []);                       // Ablage-done
+  assert.equal(listContactAssignments(db, { ...q, itemLevel: true }).items.length, 1); // Item offen
+  const off = await request(mkApp(db)).get('/api/contacts/c1/assignments?status=open');
+  assert.equal(off.body.items.length, 0);
+  const on = await request(mkApp(db, { itemLevelStatus: true })).get('/api/contacts/c1/assignments?status=open');
+  assert.equal(on.body.items.length, 1);
 });

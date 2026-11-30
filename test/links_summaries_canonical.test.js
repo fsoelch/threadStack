@@ -9,7 +9,7 @@ const Database = require('better-sqlite3');
 const { runCoreMigrations } = require('../db/schema');
 const { runArchiveMigrations } = require('../lib/archive/schema');
 const { runLinksSchemaMigrations } = require('../lib/links/schema');
-const { canonicalRef: linksCanonical } = require('../lib/links/read');
+const { canonicalRef: linksCanonical, canonicalRefs: linksCanonicalRefs } = require('../lib/links/read');
 const { runProgressMigrations } = require('../lib/progress/schema');
 const service = require('../lib/summaries/service');
 const queries = require('../lib/summaries/queries');
@@ -49,39 +49,84 @@ function artifactAt(db, refType, refId) {
 test.beforeEach(() => service._setAiForTests({ assertActive: () => {} }));
 test.afterEach(() => service._setAiForTests(undefined));
 
-test('forRefs ohne canonicalRef: Artefakt am Anker bleibt fuer die Ablage unsichtbar (Identitaet)', () => {
+const withData = (db, refs) => {
+  const m = linksCanonicalRefs(db, refs);
+  return refs.map((r) => { const c = m.get(`${r.refType}:${r.refId}`); return { ...r, dataRefType: c.refType, dataRefId: c.refId }; });
+};
+
+test('forRefs ohne dataRef-Felder: Artefakt am Anker bleibt fuer die Ablage unsichtbar (Identitaet)', () => {
   const db = mkDb(); artifactAt(db, 'todo', 'td1');
   const m = service.forRefs(db, 'u1', [{ refType: 'topic', refId: 'tp1' }], { settings: ENABLED });
   assert.equal(m.get('topic:tp1').description.status, 'not_applicable');
 });
 
-test('forRefs mit canonicalRef: Ablage zeigt Artefakt des Ankers, Key bleibt angefragter Ref', () => {
+test('forRefs mit dataRef-Feldern: Ablage zeigt Artefakt des Ankers, Key bleibt angefragter Ref', () => {
   const db = mkDb(); artifactAt(db, 'todo', 'td1');
-  const m = service.forRefs(db, 'u1', [{ refType: 'topic', refId: 'tp1' }, { refType: 'todo', refId: 'td1' }, { refType: 'topic', refId: 'tpS' }],
-    { settings: ENABLED, canonicalRef: canonicalRef(db) });
+  const refs = [{ refType: 'topic', refId: 'tp1' }, { refType: 'todo', refId: 'td1' }, { refType: 'topic', refId: 'tpS' }];
+  const m = service.forRefs(db, 'u1', withData(db, refs), { settings: ENABLED });
   assert.equal(m.get('topic:tp1').description.status, 'ready');
   assert.equal(m.get('topic:tp1').description.text, 'Kurz');
   assert.equal(m.get('todo:td1').description.status, 'ready');
   assert.equal(m.get('topic:tpS').description.status, 'not_applicable');
 });
 
-test('forRefs: Scheduler-Status wird am kanonischen Ref gefragt; fremder Ref bleibt draussen', () => {
+test('forRefs: Scheduler-Status am Daten-Ref; fremder Ref bleibt draussen; ungueltige dataRef-Felder -> Identitaet', () => {
   const db = mkDb();
   const asked = [];
   const scheduler = { status: (u, kind, t, id) => { asked.push(`${kind}:${t}:${id}`); return kind === 'description' ? { state: 'pending' } : null; } };
-  const m = service.forRefs(db, 'u2', [{ refType: 'topic', refId: 'tp1' }], { settings: ENABLED, scheduler, canonicalRef: canonicalRef(db) });
-  assert.equal(m.size, 0);
-  const m1 = service.forRefs(db, 'u1', [{ refType: 'topic', refId: 'tp1' }], { settings: ENABLED, scheduler, canonicalRef: canonicalRef(db) });
+  const refs = withData(db, [{ refType: 'topic', refId: 'tp1' }]);
+  assert.equal(service.forRefs(db, 'u2', refs, { settings: ENABLED, scheduler }).size, 0);
+  const m1 = service.forRefs(db, 'u1', refs, { settings: ENABLED, scheduler });
   assert.equal(m1.get('topic:tp1').description.status, 'pending');
   assert.ok(asked.includes('description:todo:td1'));
+  artifactAt(db, 'topic', 'tpS');
+  const m2 = service.forRefs(db, 'u1', [{ refType: 'topic', refId: 'tpS', dataRefType: 'evil', dataRefId: 5 }], { settings: ENABLED });
+  assert.equal(m2.get('topic:tpS').description.status, 'ready');
 });
 
-test('forRefs: defensiv bei werfendem/ungueltigem canonicalRef -> Identitaet', () => {
-  const db = mkDb(); artifactAt(db, 'topic', 'tpS');
-  for (const bad of [() => { throw new Error('x'); }, () => ({ refType: 'evil', refId: 'q' }), () => null]) {
-    const m = service.forRefs(db, 'u1', [{ refType: 'topic', refId: 'tpS' }], { settings: ENABLED, canonicalRef: bad });
-    assert.equal(m.get('topic:tpS').description.status, 'ready');
+function counting(db) {
+  const state = { n: 0 };
+  const proxy = new Proxy(db, {
+    get(target, prop) {
+      if (prop === 'prepare') {
+        return (sql) => {
+          const st = target.prepare(sql);
+          return new Proxy(st, {
+            get(x, p) {
+              if (p === 'all' || p === 'get' || p === 'run') return (...a) => { state.n++; return x[p](...a); };
+              const v = x[p]; return typeof v === 'function' ? v.bind(x) : v;
+            },
+          });
+        };
+      }
+      const v = target[prop]; return typeof v === 'function' ? v.bind(target) : v;
+    },
+  });
+  return { db: proxy, state };
+}
+
+test('GET /summaries mit canonicalRefs: Statement-Zahl unabhaengig von der Ref-Anzahl (kein N+1 durch Kanonisierung)', async () => {
+  const db = mkDb();
+  // 40 verknuepfte Items (Anker = ToDo, Ablage = Thema); Refs sind ToDos, weil
+  // service.isTopicArchived (vorbestehend, nicht Teil von B3) je Thema eine Query macht.
+  for (let i = 0; i < 40; i++) {
+    db.prepare("INSERT INTO meetings(id,user_id,title,color,sort_order,created_at) VALUES (?,'u1','M','#000',0,'t')").run(`mx${i}`);
+    db.prepare("INSERT INTO items(id,user_id,anchor_ref_type,anchor_ref_id,created_at,updated_at) VALUES (?,'u1','todo',?,'t','t')").run(`ix${i}`, `x${i}`);
+    db.prepare("INSERT INTO todos(id,user_id,title,description,created_at,item_id) VALUES (?,'u1','T',?,'t',?)").run(`x${i}`, LONG, `ix${i}`);
+    db.prepare("INSERT INTO topics(id,meeting_id,title,description,created_at,item_id) VALUES (?,?,'T',?,'t',?)").run(`y${i}`, `mx${i}`, LONG, `ix${i}`);
   }
+  const run = async (n) => {
+    const { db: cdb, state } = counting(db);
+    const { app } = mkApp(cdb, { canonicalRefs: (refs) => linksCanonicalRefs(cdb, refs) });
+    const refs = Array.from({ length: n }, (_, i) => `todo:x${i}`).join(',');
+    const r = await request(app).get(`/api/summaries?refs=${refs}`);
+    assert.equal(r.status, 200);
+    assert.equal(Object.keys(r.body.summaries).length, n);
+    return state.n;
+  };
+  const small = await run(2);
+  const big = await run(40);
+  assert.equal(big, small);
 });
 
 function mkApp(db, extra = {}) {
@@ -104,7 +149,7 @@ function mkApp(db, extra = {}) {
 
 test('Router GET /summaries: ueber Ablage kanonisch gelesen, Antwort nach angefragtem Ref', async () => {
   const db = mkDb(); artifactAt(db, 'todo', 'td1');
-  const { app } = mkApp(db, { canonicalRef: canonicalRef(db) });
+  const { app } = mkApp(db, { canonicalRefs: (refs) => linksCanonicalRefs(db, refs) });
   const r = await request(app).get('/api/summaries?refs=topic:tp1,todo:td1');
   assert.equal(r.status, 200);
   assert.equal(r.body.summaries['topic:tp1'].description.status, 'ready');
@@ -128,4 +173,12 @@ test('Router regenerate: Job wird fuer den kanonischen Ref eingeplant; Ownership
   assert.equal(ro.enqueued.length, 0);
   const nf = mkApp(db, { canonicalRef: canonicalRef(db), ownsRef: () => false });
   assert.equal((await request(nf.app).post('/api/summaries/description/topic/tp1/regenerate')).status, 404);
+});
+
+test('Router regenerate: werfendes canonicalRef -> 500, nichts eingeplant', async () => {
+  const db = mkDb();
+  const { app, enqueued } = mkApp(db, { canonicalRef: () => { throw new Error('boom'); } });
+  const r = await request(app).post('/api/summaries/description/topic/tp1/regenerate');
+  assert.equal(r.status, 500);
+  assert.equal(enqueued.length, 0);
 });

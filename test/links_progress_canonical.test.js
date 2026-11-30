@@ -134,12 +134,36 @@ test('Guards: ownsRef/isRefReadOnly auf angefragtem Ref, Fremd-Ref 404, Archiv-G
   assert.equal(other.status, 404);
 });
 
-test('Defensiv: canonicalRef mit ungueltiger Rueckgabe faellt auf angefragten Ref zurueck', async () => {
+test('canonicalRef: ungueltige Rueckgabe oder Wurf -> 500 (nicht geschluckt), contact-Refs gehen nie an den Resolver', async () => {
   const db = mkDb(); seed(db);
-  const app = mkApp(db, { canonicalRef: () => ({ refType: 'evil', refId: 5 }) });
-  const r = await request(app).post('/p/topic/tpS/entries').send({ body: '<p>A</p>' });
-  assert.equal(r.status, 201);
-  assert.equal(db.prepare('SELECT ref_id FROM progress_entries').get().ref_id, 'tpS');
+  for (const bad of [() => ({ refType: 'evil', refId: 5 }), () => { throw new Error('boom'); }]) {
+    const app = mkApp(db, { canonicalRef: bad });
+    const r = await request(app).post('/p/topic/tpS/entries').send({ body: '<p>A</p>' });
+    assert.equal(r.status, 500);
+    assert.equal(r.body.code, 'internal');
+  }
+  assert.equal(db.prepare('SELECT COUNT(*) n FROM progress_entries').get().n, 0);
+  const { makeCanon } = require('../lib/links/canon');
+  let calls = 0;
+  const canon = makeCanon(() => { calls++; return { refType: 'todo', refId: 'x' }; });
+  assert.deepEqual(canon('contact', 'c1'), { refType: 'contact', refId: 'c1' });
+  assert.equal(calls, 0);
+  assert.deepEqual(makeCanon()('topic', 't'), { refType: 'topic', refId: 't' });
+});
+
+test('PUT/DELETE /entries/:entryId bei verknuepftem Item: Antwort-Ref = Anker', async () => {
+  const db = mkDb(); seed(db);
+  const app = mkApp(db, { canonicalRef: canonicalRef(db) });
+  const c = await request(app).post('/p/topic/tp1/entries').send({ body: '<p>A</p>' });
+  const id = c.body.entry.id;
+  const put = await request(app).put(`/p/entries/${id}`).send({ body: '<p>B</p>' });
+  assert.equal(put.status, 200);
+  assert.equal(put.body.entry.refType, 'todo');
+  assert.equal(put.body.entry.refId, 'td1');
+  assert.equal(put.body.summary.entryCount, 1);
+  const del = await request(app).delete(`/p/entries/${id}`);
+  assert.equal(del.status, 200);
+  assert.equal(del.body.stats.entryCount, 0);
 });
 
 test('summaryFor: dataRefType/dataRefId zaehlt am Anker, Key bleibt angefragter Ref; ohne Felder unveraendert', () => {
@@ -169,6 +193,18 @@ test('mergeRef: Eintraege wandern, Meta-Konflikt: spaeteres next_step_updated_at
   assert.equal(rows.length, 1);
   assert.equal(rows[0].ref_id, 'td1');
   assert.equal(rows[0].next_step, 'neu');
+});
+
+test('mergeRef: Gleichstand -> Ziel gewinnt; ungueltige Eingabe wirft', () => {
+  const db = mkDb(); seed(db);
+  const meta = db.prepare("INSERT INTO progress_meta(ref_type,ref_id,user_id,next_step,next_step_updated_at,created_at) VALUES (?,?,'u1',?,?,'t')");
+  meta.run('topic', 'tp1', 'quelle', '2024-01-01T00:00:00.000Z');
+  meta.run('todo', 'td1', 'ziel', '2024-01-01T00:00:00.000Z');
+  mergeRef(db, { refType: 'topic', refId: 'tp1' }, { refType: 'todo', refId: 'td1' });
+  assert.equal(db.prepare('SELECT next_step FROM progress_meta').get().next_step, 'ziel');
+  assert.throws(() => mergeRef(db, null, { refType: 'todo', refId: 'a' }));
+  assert.throws(() => mergeRef(db, { refType: 'contact', refId: 'a' }, { refType: 'todo', refId: 'a' }));
+  assert.throws(() => mergeRef(db, { refType: 'topic', refId: '' }, { refType: 'todo', refId: 'a' }));
 });
 
 test('mergeRef: NULL-Quelle verliert, Quelle ohne Ziel-Meta wandert, from==to No-Op', () => {
