@@ -224,8 +224,201 @@ test('alsoInEntries: clickable/openArchive/ariaLabel/color/Fallback-Label', () =
   assert.strictEqual(e2.length, 1);
 });
 
-test('TEXTS-Konstanten', () => {
+test('TEXTS-Konstanten (wortgleich zu iOS LinkLogic.swift); ungenutzte Offline-Texte entfernt', () => {
   assert.strictEqual(L.TEXTS.allPlacesTaken, 'Bereits an allen Stellen vorhanden.');
-  assert.ok(L.TEXTS.offlineGate.startsWith('Offline nicht m\u00f6glich.'));
-  assert.ok(L.TEXTS.notSynced.startsWith('Noch nicht synchronisiert.'));
+  assert.strictEqual(L.TEXTS.offlineGate, undefined);
+  assert.strictEqual(L.TEXTS.notSynced, undefined);
+  assert.strictEqual(L.TEXTS.doneChoiceTitle, 'Wo erledigen?');
+  assert.strictEqual(L.TEXTS.reopenChoiceTitle, 'Wo wieder öffnen?');
+  assert.strictEqual(L.TEXTS.unlinkConfirmTitle, 'Verknüpfung lösen?');
+  assert.strictEqual(L.TEXTS.scopeButtonDoneHere, 'Nur hier erledigen');
+  assert.strictEqual(L.TEXTS.scopeButtonDoneEverywhere, 'Überall erledigen');
+  assert.strictEqual(L.TEXTS.scopeButtonReopenHere, 'Nur hier öffnen');
+  assert.strictEqual(L.TEXTS.scopeButtonReopenEverywhere, 'Überall öffnen');
+  assert.strictEqual(L.TEXTS.scopeButtonDeleteHere, 'Nur hier entfernen');
+  assert.strictEqual(L.TEXTS.scopeButtonDeleteEverywhere, 'Überall löschen');
+  assert.strictEqual(L.TEXTS.scopeButtonDeleteEverywhereFinal, 'Endgültig überall löschen');
+  assert.strictEqual(L.TEXTS.scopeButtonUnlink, 'Verknüpfung lösen');
+  assert.strictEqual(L.TEXTS.cancelButton, 'Abbrechen');
+  assert.strictEqual(L.TODOS_LABEL, 'Meine ToDos');
+  assert.strictEqual(L.TEXTS.todosLabel, undefined, 'Doppel-Export entfernt');
+  assert.strictEqual(L.TEXTS.currentPlaceSuffix, 'aktuelle Stelle');
+  assert.strictEqual(L.TEXTS.takenPlaceSuffix, 'bereits vorhanden');
+  assert.strictEqual(L.TEXTS.migrationNotice, 'Geteilte Themen und als ToDo markierte Themen sind jetzt „verknüpfte Items“. Sie erkennen sie an der Zeile „Auch in: ...“. Ihre Daten sind unverändert.');
+  assert.strictEqual(L.TEXTS.migrationNoticeDismiss, 'Hinweis schließen');
+  assert.strictEqual(L.linkDialogTitle('topic'), 'Thema verlinken');
+  assert.strictEqual(L.linkDialogTitle('todo'), 'ToDo verlinken');
+});
+
+const TODOS_PL = (o) => pl(Object.assign({ refType: 'todo', refId: 't1', location: 'todos', meetingId: null, meetingTitle: null, meetingColor: null }, o));
+
+test('Dialogtexte: voller Wortlaut (==) identisch zu texte_verlinkung.md / iOS', () => {
+  const li = info([CUR(), OTH({ refId: 'o1' }), TODOS_PL({ done: true })]);
+  assert.strictEqual(L.doneChoiceMessage('T', li),
+    '„T“ ist an 3 Stellen vorhanden (A, B, Meine ToDos). Soll es überall oder nur hier („A“) erledigt werden?');
+  const done = info([CUR({ done: true }), OTH({ refId: 'o1', done: true }), TODOS_PL({ done: true }),
+    OTH({ refId: 'o2', meetingId: 'mC', meetingTitle: 'C', done: true, archived: true })]);
+  assert.strictEqual(L.reopenChoiceMessage('T', done), '„T“ ist an 3 Stellen erledigt (A, B, Meine ToDos).');
+  assert.strictEqual(L.deleteChoiceTitle('T'), '„T“ löschen?');
+  assert.strictEqual(L.deleteChoiceMessage('topic', li),
+    'Dieses Thema ist an 3 Stellen vorhanden: A, B, Meine ToDos. Sie können es nur hier entfernen oder überall löschen.');
+  assert.strictEqual(L.deleteChoiceMessage('todo', li),
+    'Dieses ToDo ist an 3 Stellen vorhanden: A, B, Meine ToDos. Sie können es nur hier entfernen oder überall löschen.');
+  assert.strictEqual(L.deleteEverywhereConfirmMessage('T', li),
+    '„T“ wird an allen 3 Stellen gelöscht. Zwischenstände, Anhänge, Ansprechpartner-Zuordnungen und KI-Zusammenfassungen werden mitgelöscht. Das kann nicht rückgängig gemacht werden.');
+  const arch = info([CUR(), OTH({ refId: 'o1', meetingId: 'mX', meetingTitle: 'Altes Meeting', archived: true })]);
+  assert.strictEqual(L.deleteEverywhereConfirmMessage('T', arch),
+    '„T“ wird an allen 2 Stellen gelöscht. Zwischenstände, Anhänge, Ansprechpartner-Zuordnungen und KI-Zusammenfassungen werden mitgelöscht. Auch die Ansicht im archivierten Meeting „Altes Meeting“ geht verloren. Das kann nicht rückgängig gemacht werden.');
+  assert.strictEqual(L.unlinkConfirmMessage('T', li),
+    '„T“ wird in „A“ zu einer eigenen Kopie. Danach wirken Änderungen nicht mehr in den anderen Stellen (B, Meine ToDos). Zwischenstände und Anhänge bleiben am bisherigen gemeinsamen Item; die neue Kopie startet ohne sie. Die Kopie übernimmt Titel, Beschreibung, Topic-Zuweisungen und Ansprechpartner. Die Kopie startet offen, ohne Ergebnis.');
+});
+
+test('isLinked/currentLabel/placementNames: Hilfsfunktionen und Randfaelle (kaputtes linkInfo)', () => {
+  const li = info([CUR(), OTH()]);
+  assert.strictEqual(L.isLinked(li), true);
+  assert.strictEqual(L.currentLabel(li), 'A');
+  assert.strictEqual(L.placementNames(li), 'A, B');
+  for (const b of BAD) {
+    assert.strictEqual(L.isLinked(b), false);
+    assert.strictEqual(L.currentLabel(b), '');
+  }
+  // Titel mit Sonderzeichen werden unveraendert (als Text) eingesetzt
+  assert.ok(L.doneChoiceMessage('<b>x</b>', li).startsWith('„<b>x</b>“ ist an 2 Stellen'));
+});
+
+const same = (a, b) => assert.deepStrictEqual(JSON.parse(JSON.stringify(a)), b); // jsdom-Realm
+// ---- H1: targetOptions (Spiegel der Swift-Faelle LinkLogicTests) ------------
+const MEETINGS = [
+  { id: 'm1', title: 'Alpha', color: '#111111' },
+  { id: 'm2', title: 'Beta', color: '#222222' },
+  { id: 'm3', title: 'Gamma' },
+  { id: 'mx', title: 'Archiv', archived: true }
+];
+const mtg = (id, o) => pl(Object.assign({ refId: 'r' + id, meetingId: id, meetingTitle: id }, o));
+
+test('targetOptions: Meine ToDos zuerst, dann nur nicht archivierte Meetings in Eingabereihenfolge', () => {
+  const rows = L.targetOptions(null, MEETINGS);
+  same(rows.map(r => r.type + ':' + r.meetingId), ['todos:null', 'meeting:m1', 'meeting:m2', 'meeting:m3']);
+  assert.strictEqual(rows[0].label, 'Meine ToDos');
+  assert.strictEqual(rows[0].color, null);
+  assert.strictEqual(rows[1].color, '#111111');
+  assert.strictEqual(rows[3].color, null);
+  assert.ok(rows.every(r => r.availability === 'available'));
+});
+
+test('targetOptions: current > alreadyPlaced > available, Zeilen bleiben erhalten', () => {
+  const i = info([mtg('m1', { isCurrent: true }), mtg('m2')]);
+  const rows = L.targetOptions(i, MEETINGS);
+  assert.strictEqual(rows.find(r => r.meetingId === 'm1').availability, 'current');
+  assert.strictEqual(rows.find(r => r.meetingId === 'm2').availability, 'alreadyPlaced');
+  assert.strictEqual(rows.find(r => r.meetingId === 'm3').availability, 'available');
+  assert.strictEqual(rows[0].availability, 'available');
+});
+
+test('targetOptions: aktuelle Todos-Ablage ist "current"; andere Todos-Ablage "alreadyPlaced"', () => {
+  const cur = info([TODOS_PL({ isCurrent: true })]);
+  const rows = L.targetOptions(cur, MEETINGS);
+  assert.strictEqual(rows[0].availability, 'current');
+  assert.strictEqual(rows.length, 4);
+  const other = info([CUR({ meetingId: 'm1' }), TODOS_PL()]);
+  assert.strictEqual(L.targetOptions(other, MEETINGS)[0].availability, 'alreadyPlaced');
+});
+
+test('targetOptions: aktuelle Stelle hat Vorrang vor "bereits vorhanden" im selben Meeting', () => {
+  const i = info([mtg('m1', { refId: 'x1' }), mtg('m1', { refId: 'x2', isCurrent: true })]);
+  assert.strictEqual(L.targetOptions(i, MEETINGS).find(r => r.meetingId === 'm1').availability, 'current');
+  const j = info([mtg('m1', { refId: 'x1', isCurrent: true }), mtg('m1', { refId: 'x2' })]);
+  assert.strictEqual(L.targetOptions(j, MEETINGS).find(r => r.meetingId === 'm1').availability, 'current');
+});
+
+test('targetOptions/availableTargets: leer wenn alles belegt, ohne linkInfo alle aktiven + ToDos, Label-Fallback', () => {
+  const taken = info([mtg('m1', { isCurrent: true }), TODOS_PL()]);
+  same(L.availableTargets(taken, [MEETINGS[0]]), []);
+  same(L.availableTargets(null, MEETINGS).map(t => t.type + ':' + t.meetingId),
+    ['meeting:m1', 'meeting:m2', 'meeting:m3', 'todos:null']);
+  assert.strictEqual(L.targetOptions(null, [{ id: 'm1', title: '' }])[1].label, 'Meeting');
+  assert.strictEqual(L.targetOptions(null, [{ id: 'm1' }, null, 5, { title: 'ohne id' }]).length, 2);
+});
+
+// ---- H2: Texte und Regeln mit strictEqual -----------------------------------
+test('H2: Dialog-/Sheet-Texte wortgleich (ERWEITERUNG texte_verlinkung.md)', () => {
+  const T = L.TEXTS;
+  assert.strictEqual(L.sheetInfo('X'), '„X“ an einer weiteren Stelle anzeigen.');
+  assert.strictEqual(T.legendTarget, 'Wohin?');
+  assert.strictEqual(T.legendMode, 'Wie soll es dort erscheinen?');
+  assert.strictEqual(T.modeCopyTitle, 'Als Kopie anlegen');
+  assert.strictEqual(T.modeCopyDescription, 'Eine eigenständige Kopie. Spätere Änderungen wirken nicht auf das Original (und umgekehrt).');
+  assert.strictEqual(T.copyDetails, 'Übernommen werden Titel, Beschreibung, Topic-Zuweisungen, Ansprechpartner und Fälligkeit. Zwischenstände, Anhänge, Ergebnis und Schlafen-bis werden nicht kopiert.');
+  assert.strictEqual(T.modeLinkedTitle, 'Verknüpft anzeigen');
+  assert.strictEqual(T.modeLinkedDescription, 'Ein einziges Item an mehreren Stellen. Änderungen sind überall sichtbar. Erledigen und Löschen können Sie später pro Stelle oder überall.');
+  assert.strictEqual(L.privateNotice('todo', 'M'), 'Dieses ToDo ist privat. Im Meeting „M“ ist es dann ebenfalls sichtbar (z. B. im Export). Möchten Sie es trotzdem dort anzeigen?');
+  assert.strictEqual(L.privateNotice('topic', 'M'), 'Dieses Thema ist privat. Im Meeting „M“ ist es dann ebenfalls sichtbar (z. B. im Export). Möchten Sie es trotzdem dort anzeigen?');
+  assert.strictEqual(T.privateConfirmCheckbox, 'Ja, trotzdem dort anzeigen');
+  assert.strictEqual(T.linkSubmit, 'Verlinken');
+  assert.strictEqual(T.scopeEverywhereHint, 'Dieses Ergebnis wird an allen Stellen eingetragen.');
+  assert.strictEqual(T.alsoInLabel, 'Auch in:');
+  assert.strictEqual(L.moreChips(2), '+2 weitere');
+  assert.strictEqual(L.moreChipsAria(2), '2 weitere Stellen anzeigen');
+  assert.strictEqual(T.onlyHereDoneBadge, 'Nur hier erledigt');
+  assert.strictEqual(L.deleteFinalTitle('T'), L.deleteChoiceTitle('T'));
+  assert.strictEqual(L.deleteFinalTitle('T'), '„T“ löschen?');
+});
+
+test('H2: scopeContextLine zaehlt nur aktive Stellen; readOnlyNote; navigationAnnouncement', () => {
+  const li = info([CUR(), OTH(), TODOS_PL(), OTH({ refId: 'a', meetingId: 'mA2', meetingTitle: 'Alt', archived: true })]);
+  assert.strictEqual(L.scopeContextLine('everywhere', li), 'Gilt für: überall (3 Stellen)');
+  assert.strictEqual(L.scopeContextLine('here', li), 'Gilt für: nur „A“');
+  assert.strictEqual(L.readOnlyNote(li), 'Stand von heute (verknüpft mit B, Meine ToDos, Alt). Hier nicht bearbeitbar.');
+  assert.strictEqual(L.navigationAnnouncement('topic', 'Meeting B'), 'Thema geöffnet in „Meeting B“');
+  assert.strictEqual(L.navigationAnnouncement('todo', 'Meine ToDos'), 'ToDo geöffnet in „Meine ToDos“');
+});
+
+test('H2: Toast-Wortlaute', () => {
+  const li = info([CUR(), OTH(), TODOS_PL({ done: true }), OTH({ refId: 'q', meetingId: 'mQ', meetingTitle: 'Q', archived: true })]);
+  assert.strictEqual(L.toastLinked('topic', 'X'), 'Thema verlinkt: erscheint jetzt auch in „X“.');
+  assert.strictEqual(L.toastLinked('todo', 'X'), 'ToDo verlinkt: erscheint jetzt auch in „X“.');
+  assert.strictEqual(L.toastCopied('X'), 'Kopie in „X“ angelegt.');
+  assert.strictEqual(L.TEXTS.toastDoneEverywhere, 'Überall erledigt.');
+  assert.strictEqual(L.doneToastText('everywhere', li), 'Überall erledigt.');
+  assert.strictEqual(L.doneToastText('here', li), 'In „A“ erledigt. Weiterhin offen in: B.');
+  assert.strictEqual(L.TEXTS.toastDoneHereLast, 'Erledigt. Damit ist das Item an allen Stellen erledigt.');
+  assert.strictEqual(L.doneToastText('here', info([CUR(), TODOS_PL({ done: true })])), 'Erledigt. Damit ist das Item an allen Stellen erledigt.');
+  assert.strictEqual(L.deleteToastText('here', 'T', li), 'Aus „A“ entfernt. Weiterhin vorhanden in: B, Meine ToDos, Q.');
+  assert.strictEqual(L.deleteToastText('everywhere', 'T', li), '„T“ wurde an allen Stellen gelöscht.');
+  assert.strictEqual(L.toastDeleteEverywhere('T'), '„T“ wurde an allen Stellen gelöscht.');
+  assert.strictEqual(L.toastUnlinked('T'), 'Verknüpfung gelöst. „T“ ist hier jetzt eine eigene Kopie.');
+});
+
+test('M1: alsoInEntries readOnly -> nicht klickbar, Label ohne ". Öffnen", kein openArchive', () => {
+  const li = info([CUR(), OTH(), OTH({ refId: 'z', meetingId: 'mZ', meetingTitle: 'Z', archived: true })]);
+  const ro = L.alsoInEntries(li, { readOnly: true });
+  assert.strictEqual(ro.length, 2);
+  ro.forEach(e => { assert.strictEqual(e.nav.clickable, false); assert.strictEqual(e.nav.openArchive, false); assert.ok(!e.ariaLabel.includes('Öffnen')); });
+  assert.strictEqual(ro[0].ariaLabel, 'Auch in B');
+  assert.strictEqual(ro[1].ariaLabel, 'Auch in Z, Archiv');
+  assert.strictEqual(L.alsoInEntries(li)[0].ariaLabel, 'Auch in B. Öffnen');
+});
+
+test('M2: Migrationshinweis-Regel und Key je Benutzer', () => {
+  assert.strictEqual(L.migrationNoticeKey('anna'), 'linkMigrationNoticeDismissed.anna');
+  assert.strictEqual(L.migrationNoticeKey(''), null);
+  assert.strictEqual(L.migrationNoticeKey(undefined), null);
+  const ok = { supportsLinking: true, loggedIn: true, dismissed: false, hasLinkedItem: true };
+  assert.strictEqual(L.shouldShowMigrationNotice(ok), true);
+  for (const k of Object.keys(ok)) {
+    const bad = Object.assign({}, ok, { [k]: k === 'dismissed' ? true : false });
+    assert.strictEqual(L.shouldShowMigrationNotice(bad), false, k);
+  }
+  assert.strictEqual(L.shouldShowMigrationNotice(null), false);
+  assert.strictEqual(L.shouldShowMigrationNotice({}), false);
+});
+
+test('Themen-Detail: uniqueLinkedEntries zaehlt verknuepfte Items einmal (Repraesentant = erste nicht archivierte Ablage)', () => {
+  const mk = (id, linkId, archived, extra) => ({ id, item: { id, linkInfo: linkId
+    ? { id: linkId, linked: true, allDone: false, placements: [pl({ refId: id, isCurrent: true, archived: !!archived }), pl({ refId: id + 'o', meetingId: 'mO' })] }
+    : { id: null, linked: false, allDone: false, placements: [pl({ refId: id, isCurrent: true })] } } });
+  const e = [mk('a1', 'L1', true), mk('a2', 'L1', false), mk('s', null), mk('b1', 'L2', false), mk('b2', 'L2', false)];
+  same(L.uniqueLinkedEntries(e).map(x => x.id), ['a2', 's', 'b1']);
+  same(L.uniqueLinkedEntries(null), []);
+  same(L.uniqueLinkedEntries([null, 5, {}]).length, 3);
 });

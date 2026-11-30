@@ -269,7 +269,7 @@ function renderMain() {
 
   const selMtg = meetings.find(m => m.id === selMtgId);
   const openTopics = selMtg
-    ? (selMtg.topics || []).filter(t => !t.done && !t.isTodo)
+    ? (selMtg.topics || []).filter(t => !t.done)
     : [];
 
   show(`

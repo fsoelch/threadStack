@@ -60,7 +60,7 @@ test('todosNavMoreGroupHasNotice: true bei Stack-Tiefe > 0 oder Streak-Wert', ()
 
 const INDEX_HTML_PATH = path.resolve(__dirname, '..', 'index.html');
 const APP_JS_PATH     = path.resolve(__dirname, '..', 'public', 'app.js');
-const INDEX_HTML = fs.readFileSync(INDEX_HTML_PATH, 'utf8')
+const INDEX_HTML = require('./web_html_helper').withLinks(fs.readFileSync(INDEX_HTML_PATH, 'utf8'))
   .replace('<script defer src="/assets/app.js"></script>',
     () => `<script>${fs.readFileSync(APP_JS_PATH, 'utf8')}</script>`);
 

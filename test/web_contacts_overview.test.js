@@ -25,7 +25,7 @@ const INDEX_HTML_PATH    = path.resolve(__dirname, '..', 'index.html');
 const APP_JS_PATH        = path.resolve(__dirname, '..', 'public', 'app.js');
 const CONTACTS_JS_PATH   = path.resolve(__dirname, '..', 'public', 'contacts.js');
 
-const RAW_INDEX_HTML = fs.readFileSync(INDEX_HTML_PATH, 'utf8');
+const RAW_INDEX_HTML = require('./web_html_helper').withLinks(fs.readFileSync(INDEX_HTML_PATH, 'utf8'));
 const INDEX_HTML = RAW_INDEX_HTML
   .replace('<script defer src="/assets/app.js"></script>',
     () => `<script>${fs.readFileSync(APP_JS_PATH, 'utf8')}</script>`)
@@ -215,7 +215,7 @@ test('Todo-Karte/Themen-Karte: Overflow-Menue enthaelt "Ansprechpartner zuordnen
   assert.match(todoHtml, />Topic zuweisen</, 'Topic-Zuweisung bleibt als eigene, unterscheidbare Aktion erhalten');
 
   setAppGlobal(window, 'meetings', [{ id: 'm1', topics: [{ id: 'top1', title: 'Y', done: false, contacts: [] }] }]);
-  const topicHtml = window.renderTopicCard('m1', { id: 'top1', title: 'Y', done: false, contacts: [] }, {}, {}, false);
+  const topicHtml = window.renderTopicCard('m1', { id: 'top1', title: 'Y', done: false, contacts: [] }, {}, false);
   assert.match(topicHtml, /openContactAssignmentPickerForTopicCard\('m1','top1'\)/);
   assert.match(topicHtml, /Ansprechpartner zuordnen/);
 });
@@ -229,7 +229,7 @@ test('Chip-Anzeige: zugeordnete Ansprechpartner erscheinen als Chips auf Todo- u
   assert.match(todoHtml, /Anna Müller/);
   assert.match(todoHtml, /openContactFromChip\('c1'\)/);
 
-  const topicHtml = window.renderTopicCard('m1', { id: 'top1', title: 'Y', done: false, contacts: assignedContacts }, {}, {}, false);
+  const topicHtml = window.renderTopicCard('m1', { id: 'top1', title: 'Y', done: false, contacts: assignedContacts }, {}, false);
   assert.match(topicHtml, /tsc-assigned-chip/);
   assert.match(topicHtml, /Anna Müller/);
 });
