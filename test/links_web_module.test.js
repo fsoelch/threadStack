@@ -224,8 +224,63 @@ test('alsoInEntries: clickable/openArchive/ariaLabel/color/Fallback-Label', () =
   assert.strictEqual(e2.length, 1);
 });
 
-test('TEXTS-Konstanten', () => {
+test('TEXTS-Konstanten (wortgleich zu iOS LinkLogic.swift); ungenutzte Offline-Texte entfernt', () => {
   assert.strictEqual(L.TEXTS.allPlacesTaken, 'Bereits an allen Stellen vorhanden.');
-  assert.ok(L.TEXTS.offlineGate.startsWith('Offline nicht m\u00f6glich.'));
-  assert.ok(L.TEXTS.notSynced.startsWith('Noch nicht synchronisiert.'));
+  assert.strictEqual(L.TEXTS.offlineGate, undefined);
+  assert.strictEqual(L.TEXTS.notSynced, undefined);
+  assert.strictEqual(L.TEXTS.doneChoiceTitle, 'Wo erledigen?');
+  assert.strictEqual(L.TEXTS.reopenChoiceTitle, 'Wo wieder öffnen?');
+  assert.strictEqual(L.TEXTS.unlinkConfirmTitle, 'Verknüpfung lösen?');
+  assert.strictEqual(L.TEXTS.scopeButtonDoneHere, 'Nur hier erledigen');
+  assert.strictEqual(L.TEXTS.scopeButtonDoneEverywhere, 'Überall erledigen');
+  assert.strictEqual(L.TEXTS.scopeButtonReopenHere, 'Nur hier öffnen');
+  assert.strictEqual(L.TEXTS.scopeButtonReopenEverywhere, 'Überall öffnen');
+  assert.strictEqual(L.TEXTS.scopeButtonDeleteHere, 'Nur hier entfernen');
+  assert.strictEqual(L.TEXTS.scopeButtonDeleteEverywhere, 'Überall löschen');
+  assert.strictEqual(L.TEXTS.scopeButtonDeleteEverywhereFinal, 'Endgültig überall löschen');
+  assert.strictEqual(L.TEXTS.scopeButtonUnlink, 'Verknüpfung lösen');
+  assert.strictEqual(L.TEXTS.cancelButton, 'Abbrechen');
+  assert.strictEqual(L.TEXTS.todosLabel, 'Meine ToDos');
+  assert.strictEqual(L.TEXTS.currentPlaceSuffix, 'aktuelle Stelle');
+  assert.strictEqual(L.TEXTS.takenPlaceSuffix, 'bereits vorhanden');
+  assert.strictEqual(L.TEXTS.migrationNotice, 'Geteilte Themen und als ToDo markierte Themen sind jetzt „verknüpfte Items“. Sie erkennen sie an der Zeile „Auch in: ...“. Ihre Daten sind unverändert.');
+  assert.strictEqual(L.TEXTS.migrationNoticeDismiss, 'Hinweis schließen');
+  assert.strictEqual(L.linkDialogTitle('topic'), 'Thema verlinken');
+  assert.strictEqual(L.linkDialogTitle('todo'), 'ToDo verlinken');
+});
+
+const TODOS_PL = (o) => pl(Object.assign({ refType: 'todo', refId: 't1', location: 'todos', meetingId: null, meetingTitle: null, meetingColor: null }, o));
+
+test('Dialogtexte: voller Wortlaut (==) identisch zu texte_verlinkung.md / iOS', () => {
+  const li = info([CUR(), OTH({ refId: 'o1' }), TODOS_PL({ done: true })]);
+  assert.strictEqual(L.doneChoiceMessage('T', li),
+    '„T“ ist an 3 Stellen vorhanden (A, B, Meine ToDos). Soll es überall oder nur hier („A“) erledigt werden?');
+  const done = info([CUR({ done: true }), OTH({ refId: 'o1', done: true }), TODOS_PL({ done: true }),
+    OTH({ refId: 'o2', meetingId: 'mC', meetingTitle: 'C', done: true, archived: true })]);
+  assert.strictEqual(L.reopenChoiceMessage('T', done), '„T“ ist an 3 Stellen erledigt (A, B, Meine ToDos).');
+  assert.strictEqual(L.deleteChoiceTitle('T'), '„T“ löschen?');
+  assert.strictEqual(L.deleteChoiceMessage('topic', li),
+    'Dieses Thema ist an 3 Stellen vorhanden: A, B, Meine ToDos. Sie können es nur hier entfernen oder überall löschen.');
+  assert.strictEqual(L.deleteChoiceMessage('todo', li),
+    'Dieses ToDo ist an 3 Stellen vorhanden: A, B, Meine ToDos. Sie können es nur hier entfernen oder überall löschen.');
+  assert.strictEqual(L.deleteEverywhereConfirmMessage('T', li),
+    '„T“ wird an allen 3 Stellen gelöscht. Zwischenstände, Anhänge, Ansprechpartner-Zuordnungen und KI-Zusammenfassungen werden mitgelöscht. Das kann nicht rückgängig gemacht werden.');
+  const arch = info([CUR(), OTH({ refId: 'o1', meetingId: 'mX', meetingTitle: 'Altes Meeting', archived: true })]);
+  assert.strictEqual(L.deleteEverywhereConfirmMessage('T', arch),
+    '„T“ wird an allen 2 Stellen gelöscht. Zwischenstände, Anhänge, Ansprechpartner-Zuordnungen und KI-Zusammenfassungen werden mitgelöscht. Auch die Ansicht im archivierten Meeting „Altes Meeting“ geht verloren. Das kann nicht rückgängig gemacht werden.');
+  assert.strictEqual(L.unlinkConfirmMessage('T', li),
+    '„T“ wird in „A“ zu einer eigenen Kopie. Danach wirken Änderungen nicht mehr in den anderen Stellen (B, Meine ToDos). Zwischenstände und Anhänge bleiben am bisherigen gemeinsamen Item; die neue Kopie startet ohne sie. Die Kopie übernimmt Titel, Beschreibung, Topic-Zuweisungen und Ansprechpartner. Die Kopie startet offen, ohne Ergebnis.');
+});
+
+test('isLinked/currentLabel/placementNames: Hilfsfunktionen und Randfaelle (kaputtes linkInfo)', () => {
+  const li = info([CUR(), OTH()]);
+  assert.strictEqual(L.isLinked(li), true);
+  assert.strictEqual(L.currentLabel(li), 'A');
+  assert.strictEqual(L.placementNames(li), 'A, B');
+  for (const b of BAD) {
+    assert.strictEqual(L.isLinked(b), false);
+    assert.strictEqual(L.currentLabel(b), '');
+  }
+  // Titel mit Sonderzeichen werden unveraendert (als Text) eingesetzt
+  assert.ok(L.doneChoiceMessage('<b>x</b>', li).startsWith('„<b>x</b>“ ist an 2 Stellen'));
 });

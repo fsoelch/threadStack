@@ -82,6 +82,7 @@ let confirmCallback = null;
 // Buttons laufen, sondern bei JEDEM Schließen des #confirm-dialog (z. B. auch
 // über Escape) — siehe closeConfirm() weiter unten.
 let confirmCleanup  = null;
+let confirmCallbackAlt = null;   // dritter Button des #confirm-dialog (genericChoice)
 let themes          = [];
 let contacts        = [];
 let editContactId   = null;
@@ -432,6 +433,9 @@ function updateTopicMoreDetailsSummary() {
   const parts = [];
   const snooze = document.getElementById('t-snooze').value;
   if (snooze) parts.push(`Schlafend bis ${shortDateLabel(snooze)}`);
+  const due = document.getElementById('t-due').value;
+  if (due) parts.push(`Fällig am ${shortDateLabel(due)}`);
+  if (document.getElementById('t-private').checked) parts.push('Privat');
   const summaryEl = document.getElementById('t-more-details-summary');
   summaryEl.textContent = parts.length ? `Weitere Details – ${parts.join(', ')}` : 'Weitere Details';
   document.getElementById('t-more-details').open = parts.length > 0;
@@ -1873,6 +1877,7 @@ async function doLogin() {
     await Promise.all([loadMeetings(), loadTodos(), loadThemes(), loadContacts(), loadKnowledgePages(), loadAiSettings(), loadStack()]);
     await loadDrift();
     showApp(); render();
+    maybeShowLinksMigrationNotice();
     loadMomentumBadge().then(render);
     startSnoozeWakeupsPolling();
   } catch(e) { errEl.textContent = e.message; errEl.style.display = ''; }
@@ -2029,9 +2034,9 @@ function toggleTodosNavMore() {
 }
 
 function renderTodosNav() {
-  const openPersonal = todos.filter(t => !t.done && !isSnoozed(t)).length;
-  const openMeeting  = meetings.flatMap(m => m.topics||[]).filter(t => t.isTodo && !t.done && !isSnoozed(t)).length;
-  const total = openPersonal + openMeeting;
+  // Verlinkungskonzept (A-ARCH-9): Meine ToDos sind genau die todos-Ablagen -
+  // keine separate Zaehlung ueber isTodo-Topics mehr.
+  const total = todos.filter(t => !t.done && !isSnoozed(t)).length;
   const ic = (path, vb='0 0 24 24') => `<svg width="14" height="14" viewBox="${vb}" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round">${path}</svg>`;
   const el = document.getElementById('todos-nav');
 
@@ -2054,7 +2059,7 @@ function renderTodosNav() {
   el.innerHTML = `
     <div class="todo-nav-item ${selectedId === '__todos__' ? 'active' : ''}" onclick="selectView('__todos__')">
       <div class="todo-nav-icon">${ic('<path d="M9 12.75L11.25 15 15 9.75M21 12a9 9 0 11-18 0 9 9 0 0118 0z"/>')}</div>
-      <span class="todo-nav-label">Meine Todos</span>
+      <span class="todo-nav-label">Meine ToDos</span>
       ${total > 0 ? `<span class="pill pill-open">${total}</span>` : ''}
     </div>
     <button type="button" class="todo-nav-group-header" aria-expanded="${moreExpanded}" aria-controls="todos-nav-more" onclick="toggleTodosNavMore()">
@@ -2154,7 +2159,8 @@ function renderMeetingsList() {
   }).join('');
 }
 
-function renderMain() {
+function renderMain() { renderMainInner(); hydrateLinkedPlaces(); }
+function renderMainInner() {
   const el = document.getElementById('main-content');
   if (selectedId === '__graph__') {
     document.getElementById('graph-root').hidden = false;
@@ -2204,7 +2210,6 @@ function renderMain() {
 // ein Archiv-Hinweisbanner (Wiederherstellen/Endgültig löschen) ersetzt.
 function renderMeetingDetailHtml(m, opts) {
   const readOnly = !!(opts && opts.readOnly);
-  const groupMap = buildGroupMap();
   const themeMap = buildThemeMap();
   const lct = topicFilter.toLowerCase();
   const matchesTopic = t => !topicFilter ||
@@ -2305,21 +2310,21 @@ function renderMeetingDetailHtml(m, opts) {
             <span class="topic-group-label-text" style="color:var(--text-light)">${open.length}</span>
             <div class="topic-group-header-line"></div>
           </div>
-          ${open.map(t => renderTopicCard(m.id, t, groupMap, themeMap, readOnly)).join('')}` : ''}
+          ${open.map(t => renderTopicCard(m.id, t, themeMap, readOnly)).join('')}` : ''}
         ${snoozed.length > 0 ? `
           <div class="topic-group-header">
             <span class="topic-group-label-text sleep-label">${SVG.moon} Schlafend</span>
             <span class="topic-group-label-text" style="color:var(--text-light)">${snoozed.length}</span>
             <div class="topic-group-header-line"></div>
           </div>
-          ${snoozed.map(t => renderTopicCard(m.id, t, groupMap, themeMap, readOnly)).join('')}` : ''}
+          ${snoozed.map(t => renderTopicCard(m.id, t, themeMap, readOnly)).join('')}` : ''}
         ${done.length > 0 ? `
           <div class="topic-group-header">
             <span class="topic-group-label-text done-label">Erledigt</span>
             <span class="topic-group-label-text" style="color:var(--text-light)">${done.length}</span>
             <div class="topic-group-header-line"></div>
           </div>
-          ${done.map(t => renderTopicCard(m.id, t, groupMap, themeMap, readOnly)).join('')}` : ''}
+          ${done.map(t => renderTopicCard(m.id, t, themeMap, readOnly)).join('')}` : ''}
       </div>
     </div><!-- /full-width-view -->`;
 }
@@ -2341,31 +2346,21 @@ function renderTodosView(el) {
   const done    = visibleTodos.filter(t =>  t.done)
     .sort((a,b) => new Date(b.createdAt) - new Date(a.createdAt));
   const hasPrivate = todos.some(t => t.isPrivate);
-  // Meeting-Topics als Todo: offen + schlafende separat
-  let meetingTodosOpen    = meetings.flatMap(m =>
-    (m.topics||[]).filter(t => t.isTodo && !t.done && !isSnoozed(t)).map(t => ({ meeting: m, topic: t }))
-  );
-  const meetingTodosSnoozed = meetings.flatMap(m =>
-    (m.topics||[]).filter(t => t.isTodo && !t.done &&  isSnoozed(t)).map(t => ({ meeting: m, topic: t }))
-  );
 
   // ── Fortschritt: Sortierung "Ältester Stand zuerst" + Filter "Länger
   //    nicht dokumentiert" (Story 9). Zählt nur für die offenen Gruppen —
   //    schlafende/erledigte Todos bleiben von Filter/Sortierung unberührt.
-  const openBeforeProgressFilter = open.length + meetingTodosOpen.length;
+  const openBeforeProgressFilter = open.length;
   if (todoProgressFilterUndocumented && window.TSProgress) {
     open = open.filter(t => TSProgress.isUndocumented(t));
-    meetingTodosOpen = meetingTodosOpen.filter(x => TSProgress.isUndocumented(x.topic));
   }
   if (todoProgressSortOldest && window.TSProgress) {
     open = open.slice().sort(TSProgress.compareByProgress);
-    meetingTodosOpen = meetingTodosOpen.slice().sort((a, b) => TSProgress.compareByProgress(a.topic, b.topic));
   } else {
     open = open.slice().sort(byDueDate);
-    meetingTodosOpen = meetingTodosOpen.slice().sort((a,b) => (a.topic.sortOrder??0) - (b.topic.sortOrder??0));
   }
   const themeMap = buildThemeMap();
-  const showProgressToolbar = openBeforeProgressFilter > 0 || snoozedTodos.length > 0 || meetingTodosSnoozed.length > 0;
+  const showProgressToolbar = openBeforeProgressFilter > 0 || snoozedTodos.length > 0;
 
   el.innerHTML = `
     <div class="full-width-view">
@@ -2373,9 +2368,9 @@ function renderTodosView(el) {
         <div class="meeting-header-accent" style="background:var(--green)"></div>
         <div class="meeting-header-body">
           <div class="meeting-header-info">
-            <h1 class="meeting-title">Meine Todos</h1>
+            <h1 class="meeting-title">Meine ToDos</h1>
             <p class="meeting-description" style="color:var(--text-muted)">
-              Persönliche Aufgaben und Themen aus Meetings die auf dich warten.
+              Ihre ToDos — auch solche, die zusätzlich in Meetings verlinkt sind.
             </p>
           </div>
           <div class="meeting-header-actions">
@@ -2401,17 +2396,17 @@ function renderTodosView(el) {
           </div>
         </div>` : ''}
 
-        ${open.length === 0 && meetingTodosOpen.length === 0 && snoozedTodos.length === 0 && meetingTodosSnoozed.length === 0 ? `
+        ${open.length === 0 && snoozedTodos.length === 0 ? `
           <div class="empty-topics" style="padding:3rem">
             Keine offenen Todos — alles erledigt! 🎉
-          </div>` : (todoProgressFilterUndocumented && open.length === 0 && meetingTodosOpen.length === 0 && openBeforeProgressFilter > 0 ? `
+          </div>` : (todoProgressFilterUndocumented && open.length === 0 && openBeforeProgressFilter > 0 ? `
           <div class="empty-topics" style="padding:3rem">
             ✅ Alles aktuell dokumentiert — kein offenes Todo ohne Zwischenstand.
           </div>` : '')}
 
         ${open.length > 0 ? `
           <div class="topic-group-header">
-            <span class="topic-group-label-text open-label">Persönlich</span>
+            <span class="topic-group-label-text open-label">Offen</span>
             <span class="topic-group-label-text" style="color:var(--text-light)">${open.length}</span>
             <div class="topic-group-header-line"></div>
           </div>
@@ -2424,22 +2419,6 @@ function renderTodosView(el) {
             <div class="topic-group-header-line"></div>
           </div>
           ${snoozedTodos.map(t => renderPersonalTodoCard(t, false, themeMap)).join('')}` : ''}
-
-        ${meetingTodosOpen.length > 0 ? `
-          <div class="topic-group-header">
-            <span class="topic-group-label-text" style="color:#f59e0b">Aus Meetings</span>
-            <span class="topic-group-label-text" style="color:var(--text-light)">${meetingTodosOpen.length}</span>
-            <div class="topic-group-header-line"></div>
-          </div>
-          ${meetingTodosOpen.map(({ meeting: m, topic: t }) => renderMeetingTopicTodo(m, t, themeMap)).join('')}` : ''}
-
-        ${meetingTodosSnoozed.length > 0 ? `
-          <div class="topic-group-header">
-            <span class="topic-group-label-text sleep-label">${SVG.moon} Schlafend (Meetings)</span>
-            <span class="topic-group-label-text" style="color:var(--text-light)">${meetingTodosSnoozed.length}</span>
-            <div class="topic-group-header-line"></div>
-          </div>
-          ${meetingTodosSnoozed.map(({ meeting: m, topic: t }) => renderMeetingTopicTodo(m, t, themeMap)).join('')}` : ''}
 
         ${done.length > 0 ? `
           <div class="topic-group-header">
@@ -2457,8 +2436,6 @@ function renderTodosView(el) {
   mountTodoCardSummaries([
     ...open.map(item => ({ refType: 'todo', item })),
     ...snoozedTodos.map(item => ({ refType: 'todo', item })),
-    ...meetingTodosOpen.map(({ topic }) => ({ refType: 'topic', item: topic })),
-    ...meetingTodosSnoozed.map(({ topic }) => ({ refType: 'topic', item: topic })),
   ]);
 }
 
@@ -2490,6 +2467,7 @@ function renderPersonalTodoCard(t, isDone, themeMap) {
           ${!isDone ? `<span class="drag-handle" title="Verschieben">⠿</span>` : ''}
           <span class="topic-status-icon ${grp}">${isDone ? '✓' : ''}</span>
           <h4 class="topic-title ${isDone ? 'done-text' : ''}">${escHtml(t.title)}${t.isPrivate ? ' <span class="private-badge" title="Privat">🔒</span>' : ''}</h4>
+          ${TL().onlyHereDone(t.linkInfo) ? `<span class="only-here-done-badge"><span aria-hidden="true">✓</span> Nur hier erledigt</span>` : ''}
           ${progressBadgeHtml(t.progress)}
         </div>
         <div class="topic-actions">
@@ -2505,6 +2483,12 @@ function renderPersonalTodoCard(t, isDone, themeMap) {
               ${!isDone ? `<button onclick="closeAllOverflow(); moveToTopTodo('${t.id}')">
                 <span class="icon">⬆</span><span>Ganz nach oben</span>
               </button><hr>` : ''}
+              <button onclick="closeAllOverflow(); openLinkModal('todo','${t.id}')">
+                <span class="icon">🔗</span><span>Verlinken …</span>
+              </button>
+              ${TL().canUnlink(t.linkInfo) ? `<button onclick="closeAllOverflow(); confirmUnlinkItem('todo','${t.id}')">
+                <span class="icon">✂️</span><span>Verknüpfung lösen</span>
+              </button>` : ''}
               <button onclick="closeAllOverflow(); openMoveModalForTodo('${t.id}')">
                 <span class="icon">→</span><span>In Meeting verschieben</span>
               </button>
@@ -2519,7 +2503,7 @@ function renderPersonalTodoCard(t, isDone, themeMap) {
               </button>` : ''}
               <hr>
               <button class="danger" onclick="closeAllOverflow(); confirmDeleteTodo('${t.id}','${escHtml(t.title)}')">
-                <span class="icon">🗑️</span><span>Löschen</span>
+                <span class="icon">🗑️</span><span>${isLinkedItem(t) ? 'Löschen …' : 'Löschen'}</span>
               </button>
             </div>
           </details>
@@ -2538,6 +2522,7 @@ function renderPersonalTodoCard(t, isDone, themeMap) {
         </div>` : ''}
       ${!isDone ? `<div id="todo-card-composer-todo-${t.id}" class="ts-progress-line-host" style="display:none"></div>` : ''}
       ${cardBody.contactsHtml}
+      ${linkedPlacesHostHtml('todo', t, false)}
       ${cardBody.chipsHtml}${cardBody.toggleHtml}
       ${isDone ? `
         <div class="topic-result">
@@ -2556,79 +2541,9 @@ function renderPersonalTodoCard(t, isDone, themeMap) {
     </div>`;
 }
 
-function renderMeetingTopicTodo(m, t, themeMap) {
-  const sleeping    = isSnoozed(t);
-  // ARCHIVED_READONLY (Archiv-Feature): defensiv per Optional-Chaining
-  // gelesen, da dieses Worktree (noch) keinen gemergten Archiv-Stand hat —
-  // wird erst nach dem Merge wirksam.
-  const isArchived = !!m?.archived;
-  const themeEntries = themeMap ? (themeMap[t.id] || []) : [];
-  const cardBody = renderTodoCardBody('topic', t, themeEntries, false, isArchived);
-  return `
-    <div class="topic-card open${sleeping ? ' snoozed' : ''}">
-      <div class="topic-card-header">
-        <div class="topic-info">
-          <span class="topic-status-icon open"></span>
-          <h4 class="topic-title">${escHtml(t.title)}</h4>
-          ${progressBadgeHtml(t.progress)}
-        </div>
-        <div class="topic-actions">
-          <button class="btn btn-secondary btn-sm btn-icon" onclick="openTopicModal('${m.id}','${t.id}')" title="Bearbeiten">${SVG.pencil}</button>
-          <button class="btn btn-success btn-sm" onclick="openCompleteModal('${m.id}','${t.id}')">${SVG.check} Erledigt</button>
-          ${!isArchived ? `<button class="btn btn-secondary btn-sm btn-icon" onclick="toggleTodoCardComposer('topic','${t.id}')" aria-label="Zwischenstand erfassen" title="Zwischenstand erfassen">${SVG.notes}</button>` : ''}
-          <details class="topic-overflow" onclick="event.stopPropagation()">
-            <summary class="btn btn-secondary btn-sm btn-icon" title="Weitere Aktionen">⋯</summary>
-            <div class="topic-overflow-menu">
-              <button onclick="closeAllOverflow(); openThemeLinkModalForTopic('${m.id}','${t.id}')">
-                <span class="icon">🏷️</span><span>Topic zuweisen</span>
-              </button>
-              <button onclick="closeAllOverflow(); openContactAssignmentPickerForTopicCard('${m.id}','${t.id}')">
-                <span class="icon">👤</span><span>Ansprechpartner zuordnen</span>
-              </button>
-              <button onclick="closeAllOverflow(); openMoveModalForTopic('${m.id}','${t.id}')">
-                <span class="icon">→</span><span>In anderes Meeting verschieben</span>
-              </button>
-              <button onclick="closeAllOverflow(); toggleTopicTodo('${m.id}','${t.id}')">
-                <span class="icon">📌</span><span>Aus Todos entfernen</span>
-              </button>
-              <button onclick="closeAllOverflow(); openStackPushModal('topic','${t.id}')">
-                <span class="icon">📚</span><span>Auf Stack legen</span>
-              </button>
-              ${sleeping
-                ? `<button onclick="closeAllOverflow(); wakeUpTopic('${m.id}','${t.id}')">
-                    <span class="icon">🔔</span><span>Jetzt wecken</span>
-                  </button>`
-                : `<button onclick="closeAllOverflow(); openTopicModal('${m.id}','${t.id}')">
-                    <span class="icon">😴</span><span>Schlafen legen</span>
-                  </button>`}
-              <hr>
-              <button class="danger" onclick="closeAllOverflow(); confirmDelete('topic','${m.id}','${t.id}')">
-                <span class="icon">🗑️</span><span>Löschen</span>
-              </button>
-            </div>
-          </details>
-        </div>
-      </div>
-      ${cardBody.descriptionHtml}
-      ${renderTodoCardProgress('topic', t, false, isArchived)}
-      ${sleeping ? `
-        <div class="snooze-info">
-          ${SVG.moon} Wacht auf am ${fmtSnoozeLabel(t.snoozedUntil)}
-          <button class="snooze-wake-btn" onclick="wakeUpTopic('${m.id}','${t.id}')">🔔 Jetzt wecken</button>
-        </div>` : ''}
-      ${!isArchived ? `<div id="todo-card-composer-topic-${t.id}" class="ts-progress-line-host" style="display:none"></div>` : ''}
-      ${cardBody.contactsHtml}
-      ${cardBody.chipsHtml}${cardBody.toggleHtml}
-      <a class="todo-meeting-chip" onclick="selectMeeting('${m.id}')">
-        <span class="meeting-dot" style="background:${escHtml(m.color||'#1D6FE8')};width:7px;height:7px;border-radius:50%;display:inline-block;margin-right:3px"></span>${escHtml(m.title)}
-      </a>
-    </div>`;
-}
-
-function renderTopicCard(mid, t, groupMap, themeMap, readOnly) {
+function renderTopicCard(mid, t, themeMap, readOnly) {
   const sleeping = isSnoozed(t);
   const grp = t.done ? 'done' : 'open';
-  const groupMembers = (t.groupId && groupMap) ? (groupMap[t.groupId] || []).filter(x => x.meeting.id !== mid) : [];
   const themeEntries = themeMap ? (themeMap[t.id] || []) : [];
   const drifted     = !t.done && driftTopics.has(t.id);
   const suggestionsHtml = themeSuggestionsCache[refKey('topic', t.id)] || null;
@@ -2651,7 +2566,8 @@ function renderTopicCard(mid, t, groupMap, themeMap, readOnly) {
         <div class="topic-info">
           ${readOnly ? '' : `<span class="drag-handle" title="Reihenfolge ändern">⠿</span>`}
           <span class="topic-status-icon ${grp}">${t.done ? '✓' : ''}</span>
-          <h4 class="topic-title ${t.done ? 'done-text' : ''}">${escHtml(t.title)}</h4>
+          <h4 class="topic-title ${t.done ? 'done-text' : ''}">${escHtml(t.title)}${t.isPrivate ? ' <span class="private-badge" title="Privat">🔒</span>' : ''}</h4>
+          ${TL().onlyHereDone(t.linkInfo) ? `<span class="only-here-done-badge"><span aria-hidden="true">✓</span> Nur hier erledigt</span>` : ''}
           ${progressBadgeHtml(t.progress)}
         </div>
         ${readOnly ? '' : `
@@ -2670,9 +2586,12 @@ function renderTopicCard(mid, t, groupMap, themeMap, readOnly) {
               ${!t.done ? `<button onclick="closeAllOverflow(); moveToTopTopic('${mid}','${t.id}')">
                 <span class="icon">⬆</span><span>Ganz nach oben</span>
               </button><hr>` : ''}
-              <button onclick="closeAllOverflow(); openShareModal('${mid}','${t.id}')">
-                <span class="icon">🔗</span><span>In weiterem Meeting teilen</span>
+              <button onclick="closeAllOverflow(); openLinkModal('topic','${t.id}')">
+                <span class="icon">🔗</span><span>Verlinken …</span>
               </button>
+              ${TL().canUnlink(t.linkInfo) ? `<button onclick="closeAllOverflow(); confirmUnlinkItem('topic','${t.id}')">
+                <span class="icon">✂️</span><span>Verknüpfung lösen</span>
+              </button>` : ''}
               <button onclick="closeAllOverflow(); openMoveModalForTopic('${mid}','${t.id}')">
                 <span class="icon">→</span><span>Verschieben</span>
               </button>
@@ -2682,33 +2601,26 @@ function renderTopicCard(mid, t, groupMap, themeMap, readOnly) {
               <button onclick="closeAllOverflow(); openContactAssignmentPickerForTopicCard('${mid}','${t.id}')">
                 <span class="icon">👤</span><span>Ansprechpartner zuordnen</span>
               </button>
-              <button onclick="closeAllOverflow(); toggleTopicTodo('${mid}','${t.id}')">
-                <span class="icon">📌</span><span>${t.isTodo ? 'Aus Todos entfernen' : 'Als Todo markieren'}</span>
-              </button>
               <hr>
               <button class="danger" onclick="closeAllOverflow(); confirmDelete('topic','${mid}','${t.id}')">
-                <span class="icon">🗑️</span><span>Löschen</span>
+                <span class="icon">🗑️</span><span>${isLinkedItem(t) ? 'Löschen …' : 'Löschen'}</span>
               </button>
             </div>
           </details>
         </div>`}
       </div>
       ${t.description ? `<div class="topic-description rt-display">${displayHtml(t.description)}</div>` : ''}
+      ${!t.done && t.dueDate ? `
+        <div class="due-info">
+          <span class="due-badge ${dueDateClass(t.dueDate)}">${SVG.calendar} Fällig: ${fmtDateOnly(t.dueDate)}${dueDateSuffix(t.dueDate)}</span>
+        </div>` : ''}
       ${sleeping ? `
         <div class="snooze-info">
           ${SVG.moon} Wacht auf am ${fmtSnoozeLabel(t.snoozedUntil)}
           ${readOnly ? '' : `<button class="snooze-wake-btn" onclick="wakeUpTopic('${mid}','${t.id}')">🔔 Jetzt wecken</button>`}
         </div>` : ''}
       ${!readOnly && !t.done ? `<div id="todo-card-composer-topic-${t.id}" class="ts-progress-line-host" style="display:none"></div>` : ''}
-      ${groupMembers.length > 0 ? `
-        <div class="topic-group-chips">
-          ${groupMembers.map(x => `
-            <span class="topic-group-chip${x.topic.done ? ' done-chip' : ''}"
-                  onclick="selectMeeting('${x.meeting.id}')"
-                  title="In „${escHtml(x.meeting.title)}" öffnen">
-              🔗 ${escHtml(x.meeting.title)}${x.topic.done ? ' ✓' : ''}
-            </span>`).join('')}
-        </div>` : ''}
+      ${linkedPlacesHostHtml('topic', t, readOnly)}
       ${themeEntries.length > 0 ? `
         <div class="theme-chips">
           ${themeEntries.map(x => `
@@ -2781,16 +2693,18 @@ async function acceptThemeSuggestion(e, refType, refId, themeId) {
 // ── Wake-up (Snooze aufheben) ────────────────────────────────
 async function wakeUpTopic(mid, tid) {
   try {
+    const linked = isLinkedItem(getTopic(mid, tid));
     await api('PUT', `/meetings/${mid}/topics/${tid}`, { snoozedUntil: null });
-    Object.assign(getTopic(mid, tid), { snoozedUntil: null });
+    if (linked) await refreshLinkedData(); else Object.assign(getTopic(mid, tid), { snoozedUntil: null });
     render(); toast('Thema ist wieder aktiv');
   } catch(e) { toast(e.message, 'error'); }
 }
 
 async function wakeUpTodo(id) {
   try {
+    const linked = isLinkedItem(todos.find(t => t.id === id));
     await api('PUT', `/todos/${id}`, { snoozedUntil: null });
-    Object.assign(todos.find(t => t.id === id), { snoozedUntil: null });
+    if (linked) await refreshLinkedData(); else Object.assign(todos.find(t => t.id === id), { snoozedUntil: null });
     render(); toast('Todo ist wieder aktiv');
   } catch(e) { toast(e.message, 'error'); }
 }
@@ -2827,7 +2741,7 @@ function checkSnoozeWakeups() {
   const consider = (item, kind, label) => {
     if (!item.snoozedUntil || item.snoozedUntil.length <= 10) return; // nur bei Uhrzeit
     const dueAt = new Date(item.snoozedUntil).getTime();
-    const key = `${kind}:${item.id}:${item.snoozedUntil}`;
+    const key = `${TL().notificationKey(item, kind)}:${item.snoozedUntil}`;
     if (dueAt <= Date.now() && !notified[key]) {
       const body = (kind === 'todo' && item.isPrivate) ? 'Ein privates Todo ist aufgewacht' : `${label}: ${item.title}`;
       new Notification('ThreadStack — aufgewacht', { body });
@@ -2853,11 +2767,12 @@ function openMoveModalForTopic(mid, tid) {
   document.getElementById('move-modal-info').textContent  =
     `„${t.title}" verschieben — wählen Sie das Ziel. Das Thema wird vollständig dorthin verschoben.`;
 
-  const others = meetings.filter(m => m.id !== mid);
+  // Nur Ziele anbieten, an denen das Item noch keine Ablage hat (sonst 409 ALREADY_PLACED).
+  const targets = TL().availableTargets(effectiveLinkInfo('topic', t, mid), meetings);
   const sel = document.getElementById('move-target-select');
   sel.innerHTML =
-    `<option value="">📋 Persönliche Todos</option>` +
-    others.map(m => `<option value="${m.id}">📅 ${escHtml(m.title)}</option>`).join('');
+    targets.filter(x => x.type === 'todos').map(() => `<option value="">📋 ${escHtml(TL().TODOS_LABEL)}</option>`).join('') +
+    targets.filter(x => x.type === 'meeting').map(x => `<option value="${escHtml(x.meetingId)}">📅 ${escHtml(x.label)}</option>`).join('');
 
   document.getElementById('move-error').style.display = 'none';
   document.getElementById('move-modal').style.display = 'flex';
@@ -2873,10 +2788,11 @@ function openMoveModalForTodo(todoId) {
     `„${t.title}" in ein Meeting verschieben — z. B. um es dort an jemanden zu übergeben.`;
 
   const sel = document.getElementById('move-target-select');
-  if (meetings.length === 0) {
+  const meetingTargets = TL().availableTargets(effectiveLinkInfo('todo', t, null), meetings).filter(x => x.type === 'meeting');
+  if (meetingTargets.length === 0) {
     sel.innerHTML = '<option value="" disabled>Keine Meetings vorhanden</option>';
   } else {
-    sel.innerHTML = meetings.map(m => `<option value="${m.id}">📅 ${escHtml(m.title)}</option>`).join('');
+    sel.innerHTML = meetingTargets.map(x => `<option value="${escHtml(x.meetingId)}">📅 ${escHtml(x.label)}</option>`).join('');
   }
 
   document.getElementById('move-error').style.display = 'none';
@@ -2912,7 +2828,7 @@ async function saveMoveModal() {
         toast(`Thema nach „${getMeeting(res.targetId)?.title}" verschoben`);
       } else {
         selectedId = '__todos__';
-        toast('Thema in persönliche Todos verschoben');
+        toast('Thema nach „Meine ToDos“ verschoben');
       }
     } else {
       const res = await api('POST', `/todos/${moveSrcCtx.todoId}/move`, { targetMeetingId: targetVal });
@@ -2922,7 +2838,10 @@ async function saveMoveModal() {
       toast(`Todo nach „${getMeeting(res.targetMeetingId)?.title}" verschoben`);
     }
     render();
-  } catch(e) { errEl.textContent = e.message; errEl.style.display = ''; }
+  } catch(e) {
+    errEl.textContent = (e.code === 'ALREADY_PLACED' || e.code === 'ARCHIVED_READONLY' || e.code === 'rate_limited') ? TL().errorText(e.code, { action: 'link' }) : e.message;
+    errEl.style.display = '';
+  }
   finally { setBusy('move-save-btn', false); }
 }
 
@@ -3152,8 +3071,10 @@ async function saveTodoModal() {
   const wasNewTodo = !editTodoId;
   try {
     if (editTodoId) {
+      const wasLinkedTodo = isLinkedItem(todos.find(t => t.id === editTodoId));
       await api('PUT', `/todos/${editTodoId}`, data);
-      Object.assign(todos.find(t => t.id === editTodoId), { ...data, isPrivate: data.isPrivate });
+      if (wasLinkedTodo) await refreshLinkedData();
+      else Object.assign(todos.find(t => t.id === editTodoId), { ...data, isPrivate: data.isPrivate });
       savedTodoId = editTodoId;
     } else {
       const t = await api('POST', '/todos', data);
@@ -3188,14 +3109,20 @@ async function saveTodoModal() {
 }
 
 async function reopenPersonalTodo(id) {
+  const t = todos.find(x => x.id === id);
+  const scope = await resolveReopenScope(t);
+  if (scope === null) return;
+  const linked = isLinkedItem(t);
   try {
-    await api('PUT', `/todos/${id}`, { done: false });
-    Object.assign(todos.find(t => t.id === id), { done: false });
+    await api('PUT', `/todos/${id}`, linked ? { done: false, scope } : { done: false });
+    if (linked) await refreshLinkedData(); else Object.assign(todos.find(x => x.id === id), { done: false });
     render(); toast('Todo wieder geöffnet');
-  } catch(e) { toast(e.message, 'error'); }
+  } catch(e) { if (linked) await handleLinkActionError(e, 'reopen'); else toast(e.message, 'error'); }
 }
 
 function confirmDeleteTodo(id, name) {
+  const linkedTodo = todos.find(x => x.id === id);
+  if (isLinkedItem(linkedTodo)) { runLinkedDelete('todo', linkedTodo, `/todos/${id}`); return; }
   confirmCallback = async () => {
     try {
       await api('DELETE', `/todos/${id}`);
@@ -3209,17 +3136,6 @@ function confirmDeleteTodo(id, name) {
   document.getElementById('confirm-dialog').style.display = 'flex';
 }
 
-async function toggleTopicTodo(mid, tid) {
-  const t = getTopic(mid, tid);
-  if (!t) return;
-  try {
-    await api('PUT', `/meetings/${mid}/topics/${tid}`, { isTodo: !t.isTodo });
-    t.isTodo = !t.isTodo;
-    render();
-    toast(t.isTodo ? 'Als Todo markiert' : 'Todo-Markierung entfernt');
-  } catch(e) { toast(e.message, 'error'); }
-}
-
 async function markMeetingTopicDone(mid, tid) {
   try {
     await api('PUT', `/meetings/${mid}/topics/${tid}`, { done: true });
@@ -3228,7 +3144,7 @@ async function markMeetingTopicDone(mid, tid) {
   } catch(e) { toast(e.message, 'error'); }
 }
 
-const VIEW_LABELS = { '__themes__':'Wissen', '__contacts__':'Ansprechpartner', '__todos__':'Meine Todos', '__eod__':'Tagesabschluss', '__stack_history__':'Stack-Historie', '__digest__':'Wochen-Digest', '__momentum__':'Fortschritt', '__graph__':'Graph', '__archive__':'Archiv', '__archive_detail__':'Archiv' };
+const VIEW_LABELS = { '__themes__':'Wissen', '__contacts__':'Ansprechpartner', '__todos__':'Meine ToDos', '__eod__':'Tagesabschluss', '__stack_history__':'Stack-Historie', '__digest__':'Wochen-Digest', '__momentum__':'Fortschritt', '__graph__':'Graph', '__archive__':'Archiv', '__archive_detail__':'Archiv' };
 function updateTopbar(title) {
   const el = document.getElementById('topbar-title');
   if (el) el.textContent = title || '—';
@@ -3513,6 +3429,8 @@ function openTopicModal(mid, tid) {
     document.getElementById('t-desc-wrapper').style.display = '';
   }
   applyTopicSnoozeToForm(t);
+  document.getElementById('t-due').value = t?.dueDate ? String(t.dueDate).slice(0, 10) : '';
+  document.getElementById('t-private').checked = !!t?.isPrivate;
   updateTopicMoreDetailsSummary();
   const rs = document.getElementById('t-result-section');
   if (t) {
@@ -3581,6 +3499,8 @@ async function saveTopicModal() {
   const data = {
     title,
     description: getRT('t-desc'),
+    dueDate: document.getElementById('t-due').value || null,
+    isPrivate: document.getElementById('t-private').checked,
     snoozedUntil: (() => {
       const d = document.getElementById('t-snooze').value;
       if (!d) return null;
@@ -3606,8 +3526,9 @@ async function saveTopicModal() {
     if (editTopicId) {
       const t = getTopic(editTopicMid, editTopicId);
       await api('PUT', `/meetings/${editTopicMid}/topics/${editTopicId}`, data);
-      if (t?.groupId) {
-        await loadMeetings();
+      if (isLinkedItem(t)) {
+        // Gemeinsame Felder gelten an allen Stellen -> neu laden (Verlinkungskonzept)
+        await refreshLinkedData();
       } else {
         Object.assign(t, data);
       }
@@ -3634,9 +3555,14 @@ async function saveTopicModal() {
 }
 
 // ── Complete Modal ───────────────────────────────────────────
-function openCompleteTodoModal(id) {
-  completeMid = null; completeTid = null; completeTodoId = id;
+let completeScope = 'here';
+async function openCompleteTodoModal(id) {
   const t = todos.find(x => x.id === id);
+  const scope = await resolveDoneScope(t);
+  if (scope === null) return;
+  completeScope = scope;
+  completeMid = null; completeTid = null; completeTodoId = id;
+  applyCompleteScopeLine(t, scope);
   setRT('c-result', t?.result || '');
   document.getElementById('c-date').value = t?.resultDate || nowLocal();
   aiResultDraftCtx = { refType: 'todo', refId: id };
@@ -3646,9 +3572,13 @@ function openCompleteTodoModal(id) {
   setTimeout(() => document.getElementById('c-result').focus(), 50);
 }
 
-function openCompleteModal(mid, tid) {
-  completeMid = mid; completeTid = tid; completeTodoId = null;
+async function openCompleteModal(mid, tid) {
   const t = getTopic(mid, tid);
+  const scope = await resolveDoneScope(t);
+  if (scope === null) return;
+  completeScope = scope;
+  completeMid = mid; completeTid = tid; completeTodoId = null;
+  applyCompleteScopeLine(t, scope);
   setRT('c-result', t?.result || '');
   document.getElementById('c-date').value   = t?.resultDate || nowLocal();
   aiResultDraftCtx = { refType: 'topic', refId: tid };
@@ -3666,47 +3596,48 @@ async function saveCompleteModal() {
   // (siehe Architektur-Vertrag M1/M2) - additiv, ändert nichts am
   // bestehenden Verhalten für Nutzer ohne das Momentum-Modul.
   if (window.TSMomentum) data.utcOffsetMinutes = window.TSMomentum.utcOffsetMinutes();
+  const srcItem = completeTodoId ? todos.find(t => t.id === completeTodoId) : getTopic(completeMid, completeTid);
+  const linked = isLinkedItem(srcItem);
+  const scope = completeScope;
+  const hereLabel = linked ? TL().currentLabel(srcItem.linkInfo) : '';
+  const othersOpen = linked ? TL().alsoInEntries(srcItem.linkInfo).filter(e => !e.archived && !e.done).map(e => e.label) : [];
+  if (linked) data.scope = scope;
   setBusy('cm-save-btn', true);
   try {
     let res;
     if (completeTodoId) {
       res = await api('PUT', `/todos/${completeTodoId}`, data);
-      Object.assign(todos.find(t => t.id === completeTodoId), data);
+      if (!linked) Object.assign(todos.find(t => t.id === completeTodoId), data);
     } else {
       res = await api('PUT', `/meetings/${completeMid}/topics/${completeTid}`, data);
-      Object.assign(getTopic(completeMid, completeTid), data);
+      if (!linked) Object.assign(getTopic(completeMid, completeTid), data);
     }
+    if (linked) await refreshLinkedData();
     closeCompleteModal(); render();
     if (window.TSMomentum && res?.momentum) {
       window.TSMomentum.showCompletionToast(res.momentum);
       loadMomentumBadge().then(render);
+    } else if (linked) {
+      if (scope === 'everywhere') toast('Überall erledigt.');
+      else if (othersOpen.length === 0) toast('Erledigt. Damit ist das Item an allen Stellen erledigt.');
+      else toast(`In „${hereLabel}“ erledigt. Weiterhin offen in: ${othersOpen.join(', ')}.`);
     } else {
       toast('Als erledigt markiert');
     }
-  } catch(e) { toast(e.message, 'error'); }
+  } catch(e) { if (linked) await handleLinkActionError(e, 'complete'); else toast(e.message, 'error'); }
   finally { setBusy('cm-save-btn', false); }
 }
 
 async function reopenTopic(mid, tid) {
+  const t = getTopic(mid, tid);
+  const scope = await resolveReopenScope(t);
+  if (scope === null) return;
+  const linked = isLinkedItem(t);
   try {
-    await api('PUT', `/meetings/${mid}/topics/${tid}`, { done: false });
-    Object.assign(getTopic(mid, tid), { done: false });
+    await api('PUT', `/meetings/${mid}/topics/${tid}`, linked ? { done: false, scope } : { done: false });
+    if (linked) await refreshLinkedData(); else Object.assign(getTopic(mid, tid), { done: false });
     render(); toast('Thema wieder geöffnet');
-  } catch(e) { toast(e.message, 'error'); }
-}
-
-// ── Shared topics ────────────────────────────────────────────
-function buildGroupMap() {
-  const map = {};
-  for (const m of meetings) {
-    for (const t of (m.topics || [])) {
-      if (t.groupId) {
-        if (!map[t.groupId]) map[t.groupId] = [];
-        map[t.groupId].push({ meeting: m, topic: t });
-      }
-    }
-  }
-  return map;
+  } catch(e) { if (linked) await handleLinkActionError(e, 'reopen'); else toast(e.message, 'error'); }
 }
 
 // ── Themes (Topics) ──────────────────────────────────────────
@@ -5097,42 +5028,517 @@ async function removeThemeLink(linkId) {
   } catch(e) { toast(e.message, 'error'); }
 }
 
-let shareMid = null, shareTid = null;
+// ── Verlinkungskonzept (Arbeitspaket W2) ─────────────────────
+// Alle Entscheidungen (Abfrage-Regeln, Texte, Fehlercodes) kommen aus
+// public/links.js (window.ThreadLinks). Hier steht nur die Verdrahtung mit
+// dem DOM/der API. Rendering aus Server-Daten ausschliesslich per
+// textContent/DOM-API bzw. escHtml.
 
-function openShareModal(mid, tid) {
-  shareMid = mid; shareTid = tid;
-  const t = getTopic(mid, tid);
-  const usedMeetingIds = new Set(
-    t?.groupId
-      ? meetings.flatMap(m => m.topics).filter(x => x.groupId === t.groupId).map(x => x.meetingId)
-      : [mid]
-  );
-  const available = meetings.filter(m => !usedMeetingIds.has(m.id));
-  if (available.length === 0) {
-    toast('Dieses Thema ist bereits in allen Meetings vorhanden.', 'error');
-    return;
-  }
-  const sel = document.getElementById('share-target-meeting');
-  sel.innerHTML = available.map(m => `<option value="${m.id}">${escHtml(m.title)}</option>`).join('');
-  document.getElementById('share-error').style.display = 'none';
-  document.getElementById('share-modal').style.display = 'flex';
+// Fallback, falls links.js (noch) nicht geladen ist (z.B. in Tests ohne
+// externe Skripte): alles verhaelt sich wie "eigenstaendiges Item".
+const LINK_STUB = {
+  TEXTS: { cancelButton: 'Abbrechen', allPlacesTaken: 'Bereits an allen Stellen vorhanden.', todosLabel: 'Meine ToDos', currentPlaceSuffix: 'aktuelle Stelle', takenPlaceSuffix: 'bereits vorhanden' },
+  TODOS_LABEL: 'Meine ToDos',
+  isLinked: () => false, currentLabel: () => '',
+  needsDoneScopePrompt: () => false, needsReopenScopePrompt: () => false,
+  needsDeleteScopePrompt: () => false, canUnlink: () => false, onlyHereDone: () => false,
+  alsoInEntries: () => [], availableTargets: () => [], placementNames: () => '',
+  notificationKey: (o, refType) => `${refType}:${o && o.id != null ? o.id : ''}`,
+  linkDialogTitle: (t) => (t === 'topic' ? 'Thema verlinken' : 'ToDo verlinken'),
+  errorInfo: () => ({ text: 'Aktion war nicht möglich.', reload: false, reshowPrivate: false }),
+  errorText: () => 'Aktion war nicht möglich.',
+};
+function TL() { return window.ThreadLinks || LINK_STUB; }
+function isLinkedItem(item) { return !!(item && TL().isLinked(item.linkInfo)); }
+
+// Aktualisiert die Listen, die linkInfo tragen (Meetings + Meine ToDos).
+async function refreshLinkedData() { await Promise.all([loadMeetings(), loadTodos()]); }
+// Nach Aktionen, die Kind-Daten bewegen (Kopie/Loesen/Loeschen): zusaetzlich Topics laden.
+async function refreshAfterLinkAction() {
+  await Promise.all([refreshLinkedData(), Promise.resolve().then(() => loadThemes()).catch(() => {})]);
 }
 
-function closeShareModal() { document.getElementById('share-modal').style.display = 'none'; }
+function findLinkItem(refType, refId) {
+  if (refType === 'todo') {
+    const t = todos.find(x => x.id === refId);
+    return t ? { item: t, meetingId: null } : null;
+  }
+  if (refType === 'topic') {
+    for (const m of meetings) {
+      const t = (m.topics || []).find(x => x.id === refId);
+      if (t) return { item: t, meetingId: m.id };
+    }
+  }
+  return null;
+}
+
+// Fehler -> Text/Reload ueber ThreadLinks.errorInfo (K1). Transportfehler
+// (kein HTTP-Status) -> "offline"-Text; Sitzungsende behaelt seine Meldung.
+function linkErrorInfo(e, action, ctx) {
+  let code = e && e.code;
+  if (e && e.message === 'Sitzung abgelaufen') return { text: e.message, reload: false, reshowPrivate: false };
+  if (!e || !e.status) code = 'offline';
+  return TL().errorInfo(code, Object.assign({ action }, ctx || {}));
+}
+async function handleLinkActionError(e, action, ctx) {
+  const info = linkErrorInfo(e, action, ctx);
+  toast(info.text, 'error');
+  if (info.reload) { try { await refreshLinkedData(); render(); } catch { /* best effort */ } }
+  return info;
+}
+
+// aria-live-Ansage (Navigation, Status)
+function announceLink(msg) {
+  const el = document.getElementById('link-live');
+  if (!el) return;
+  el.textContent = '';
+  el.textContent = msg;
+}
+
+// ── "Auch in"-Zeile (S2) ─────────────────────────────────────
+const linkedPlacesRegistry = {};     // key `${refType}:${id}` -> { linkInfo, readOnly }
+const linkedPlacesExpanded = new Set();
+const LINKED_PLACES_VISIBLE = 3;
+
+// Liefert nur einen leeren Host (data-link-ref); der Inhalt wird nach dem
+// Rendern per DOM-API gefuellt (hydrateLinkedPlaces).
+function linkedPlacesHostHtml(refType, item, readOnly) {
+  if (!item || item.id == null) return '';
+  if (TL().alsoInEntries(item.linkInfo).length === 0) return '';
+  const key = `${refType}:${item.id}`;
+  linkedPlacesRegistry[key] = { linkInfo: item.linkInfo, readOnly: !!readOnly };
+  return `<div class="linked-places" data-link-ref="${escHtml(key)}"></div>`;
+}
+
+function safeCssColor(c) {
+  return (typeof c === 'string' && /^#[0-9a-fA-F]{3,8}$/.test(c)) ? c : null;
+}
+
+function renderLinkedPlacesInto(host) {
+  const key = host.getAttribute('data-link-ref');
+  const reg = key && linkedPlacesRegistry[key];
+  host.textContent = '';
+  if (!reg) return;
+  const entries = TL().alsoInEntries(reg.linkInfo);
+  if (entries.length === 0) return;
+  const doc = host.ownerDocument;
+
+  const label = doc.createElement('span');
+  label.className = 'linked-places-label';
+  const icon = doc.createElement('span');
+  icon.setAttribute('aria-hidden', 'true');
+  icon.textContent = '🔗 ';
+  label.appendChild(icon);
+  label.appendChild(doc.createTextNode('Auch in:'));
+  host.appendChild(label);
+
+  const expanded = linkedPlacesExpanded.has(key);
+  const visible = expanded ? entries : entries.slice(0, LINKED_PLACES_VISIBLE);
+  visible.forEach(entry => {
+    const btn = doc.createElement('button');
+    btn.type = 'button';
+    btn.className = 'topic-group-chip' + (entry.done ? ' done-chip' : '') + (entry.archived ? ' archived-chip' : '');
+    btn.setAttribute('aria-label', entry.ariaLabel);
+    const color = safeCssColor(entry.color);
+    if (color) {
+      const dot = doc.createElement('span');
+      dot.className = 'chip-dot';
+      dot.setAttribute('aria-hidden', 'true');
+      dot.style.backgroundColor = color;
+      btn.appendChild(dot);
+    } else if (entry.nav && entry.nav.kind === 'todos') {
+      const ic = doc.createElement('span');
+      ic.setAttribute('aria-hidden', 'true');
+      ic.textContent = '📋';
+      btn.appendChild(ic);
+    }
+    if (entry.done) {
+      const chk = doc.createElement('span');
+      chk.setAttribute('aria-hidden', 'true');
+      chk.textContent = '✓';
+      btn.appendChild(chk);
+    }
+    btn.appendChild(doc.createTextNode(entry.label + (entry.statusText ? ' · ' + entry.statusText : '')));
+    if (entry.archived) btn.title = 'Archiviertes Meeting';
+    if (entry.nav && entry.nav.clickable) {
+      btn.addEventListener('click', () => navigateToLinkedPlace(entry.nav));
+    } else {
+      btn.setAttribute('aria-disabled', 'true');
+    }
+    host.appendChild(btn);
+  });
+
+  if (entries.length > LINKED_PLACES_VISIBLE) {
+    const more = doc.createElement('button');
+    more.type = 'button';
+    more.className = 'topic-group-chip linked-places-more';
+    more.setAttribute('aria-expanded', expanded ? 'true' : 'false');
+    more.textContent = expanded ? 'weniger' : `+${entries.length - LINKED_PLACES_VISIBLE} weitere`;
+    more.addEventListener('click', () => {
+      if (linkedPlacesExpanded.has(key)) linkedPlacesExpanded.delete(key); else linkedPlacesExpanded.add(key);
+      renderLinkedPlacesInto(host);
+    });
+    host.appendChild(more);
+  }
+
+  if (reg.readOnly) {
+    const note = doc.createElement('p');
+    note.className = 'archive-linked-note';
+    note.style.flexBasis = '100%';
+    note.textContent = `Stand von heute (verknüpft mit ${entries.map(e => e.label).join(', ')}). Hier nicht bearbeitbar.`;
+    host.appendChild(note);
+  }
+}
+
+function hydrateLinkedPlaces(root) {
+  (root || document).querySelectorAll('.linked-places[data-link-ref]').forEach(renderLinkedPlacesInto);
+}
+
+// Chip-Navigation: Ansicht wechseln, Karte 2 s hervorheben, aria-live melden.
+function navigateToLinkedPlace(nav) {
+  if (!nav || !nav.clickable) return;
+  const word = nav.refType === 'todo' ? 'ToDo' : 'Thema';
+  if (nav.kind === 'meeting' && nav.archived) {
+    if (nav.openArchive && nav.meetingId) {
+      selectArchiveDetail(nav.meetingId);
+      announceLink('Archivansicht geöffnet');
+    }
+    return;
+  }
+  let where;
+  if (nav.kind === 'todos') {
+    selectView('__todos__');
+    where = TL().TODOS_LABEL;
+  } else {
+    selectMeeting(nav.meetingId);
+    where = (getMeeting(nav.meetingId) || {}).title || 'Meeting';
+  }
+  announceLink(`${word} geöffnet in ${where}`);
+  highlightLinkedCard(nav.refId);
+}
+
+function highlightLinkedCard(refId) {
+  const card = Array.from(document.querySelectorAll('.topic-card'))
+    .find(el => el.dataset.tid === refId || el.dataset.todoid === refId);
+  if (!card) return;
+  card.classList.add('link-highlight');
+  try {
+    const reduce = window.matchMedia && window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+    if (typeof card.scrollIntoView === 'function') card.scrollIntoView({ block: 'center', behavior: reduce ? 'auto' : 'smooth' });
+  } catch { /* Scrollen ist best effort */ }
+  setTimeout(() => card.classList.remove('link-highlight'), 2000);
+}
+
+// ── Verlinken-Dialog (#share-modal in-place erweitert, S1) ───
+let linkCtx = null;   // { refType, refId, item, linkInfo, token, forcePrivate, returnFocus }
+
+function newLinkClientToken() {
+  try {
+    if (window.crypto && typeof window.crypto.randomUUID === 'function') return window.crypto.randomUUID();
+  } catch { /* Fallback unten */ }
+  return 'l' + Date.now().toString(36) + Math.random().toString(36).slice(2, 12);
+}
+
+// linkInfo der Quelle; bei altem Server ohne linkInfo: synthetische
+// Einzel-Ablage, damit die aktuelle Stelle nie als Ziel angeboten wird.
+function effectiveLinkInfo(refType, item, meetingId) {
+  if (item && item.linkInfo && Array.isArray(item.linkInfo.placements)) return item.linkInfo;
+  const m = meetingId ? getMeeting(meetingId) : null;
+  return {
+    id: null, linked: false, allDone: !!(item && item.done),
+    placements: [{
+      refType, refId: item ? item.id : '', location: refType === 'todo' ? 'todos' : 'meeting',
+      meetingId: meetingId || null, meetingTitle: m ? m.title : null, meetingColor: m ? m.color : null,
+      archived: false, done: !!(item && item.done), isCurrent: true,
+    }],
+  };
+}
+
+function linkTargetValue(t) { return t.type === 'todos' ? '__todos__' : t.meetingId; }
+
+function selectedLinkTarget() {
+  const el = document.querySelector('#link-target-list input[name="link-target"]:checked');
+  if (!el || !linkCtx) return null;
+  return TL().availableTargets(linkCtx.linkInfo, meetings).find(t => linkTargetValue(t) === el.value) || null;
+}
+function selectedLinkMode() {
+  const el = document.querySelector('#share-modal input[name="link-mode"]:checked');
+  return el && (el.value === 'copy' || el.value === 'linked') ? el.value : null;
+}
+
+function renderLinkTargets() {
+  const list = document.getElementById('link-target-list');
+  const doc = document;
+  list.textContent = '';
+  const li = linkCtx.linkInfo;
+  const allowed = new Set(TL().availableTargets(li, meetings).map(linkTargetValue));
+  const current = (li.placements || []).find(p => p.isCurrent) || null;
+  const rows = [{ value: '__todos__', label: TL().TODOS_LABEL, color: null, isTodos: true }]
+    .concat(meetings.filter(m => !m.archived).map(m => ({ value: m.id, label: m.title || 'Meeting', color: safeCssColor(m.color), isTodos: false })));
+  rows.forEach((r, i) => {
+    const enabled = allowed.has(r.value);
+    const lab = doc.createElement('label');
+    lab.className = 'link-option' + (enabled ? '' : ' disabled');
+    const input = doc.createElement('input');
+    input.type = 'radio'; input.name = 'link-target'; input.value = r.value;
+    input.disabled = !enabled;
+    input.addEventListener('change', onLinkFormChange);
+    lab.appendChild(input);
+    const text = doc.createElement('span');
+    text.className = 'link-option-text';
+    const name = doc.createElement('span');
+    if (r.color) {
+      const dot = doc.createElement('span');
+      dot.className = 'chip-dot'; dot.setAttribute('aria-hidden', 'true'); dot.style.backgroundColor = r.color;
+      name.appendChild(dot);
+    } else if (r.isTodos) {
+      const ic = doc.createElement('span'); ic.setAttribute('aria-hidden', 'true'); ic.textContent = '📋 ';
+      name.appendChild(ic);
+    }
+    name.appendChild(doc.createTextNode(r.label));
+    text.appendChild(name);
+    if (!enabled) {
+      const isCurrent = current && (r.isTodos ? current.location === 'todos' : current.meetingId === r.value);
+      const hint = doc.createElement('span');
+      hint.className = 'link-option-desc';
+      hint.id = 'link-target-hint-' + i;
+      hint.textContent = isCurrent ? TL().TEXTS.currentPlaceSuffix : TL().TEXTS.takenPlaceSuffix;
+      text.appendChild(hint);
+      input.setAttribute('aria-describedby', hint.id);
+      lab.setAttribute('aria-disabled', 'true');
+    }
+    lab.appendChild(text);
+    list.appendChild(lab);
+  });
+  const none = allowed.size === 0;
+  const empty = document.getElementById('link-empty');
+  empty.style.display = none ? '' : 'none';
+  empty.textContent = none ? TL().TEXTS.allPlacesTaken : '';
+  document.getElementById('link-target-fieldset').style.display = none ? 'none' : '';
+  document.getElementById('link-mode-fieldset').style.display = none ? 'none' : '';
+}
+
+function onLinkFormChange() {
+  if (!linkCtx) return;
+  const target = selectedLinkTarget();
+  const mode = selectedLinkMode();
+  const box = document.getElementById('link-private-box');
+  const needPrivate = !!(target && target.type === 'meeting' && (linkCtx.item.isPrivate === true || linkCtx.forcePrivate));
+  box.style.display = needPrivate ? '' : 'none';
+  if (needPrivate) {
+    const word = linkCtx.refType === 'topic' ? 'Thema' : 'ToDo';
+    document.getElementById('link-private-text').textContent =
+      `Dieses ${word} ist privat. Im Meeting „${target.label}“ ist es dann ebenfalls sichtbar (z. B. im Export). Möchten Sie es trotzdem dort anzeigen?`;
+  }
+  const confirmed = document.getElementById('link-private-confirm').checked;
+  document.getElementById('share-save-btn').disabled = !(target && mode && (!needPrivate || confirmed));
+}
+
+function openLinkModal(refType, refId) {
+  if (refType !== 'topic' && refType !== 'todo') return;
+  const found = findLinkItem(refType, refId);
+  if (!found) return;
+  const { item, meetingId } = found;
+  linkCtx = {
+    refType, refId, item, token: newLinkClientToken(), forcePrivate: false,
+    linkInfo: effectiveLinkInfo(refType, item, meetingId),
+    returnFocus: document.activeElement,
+  };
+  document.getElementById('share-modal-title').textContent = TL().linkDialogTitle(refType);
+  document.getElementById('share-modal-info').textContent = `„${item.title}“ an einer weiteren Stelle anzeigen.`;
+  document.querySelectorAll('#share-modal input[name="link-mode"]').forEach(r => { r.checked = false; });
+  document.getElementById('link-private-confirm').checked = false;
+  document.getElementById('link-private-box').style.display = 'none';
+  const errEl = document.getElementById('share-error');
+  errEl.style.display = 'none'; errEl.textContent = '';
+  document.getElementById('share-save-btn').disabled = true;
+  renderLinkTargets();
+  document.getElementById('share-modal').style.display = 'flex';
+  const first = document.querySelector('#link-target-list input[name="link-target"]:not(:disabled)');
+  setTimeout(() => {
+    const el = first || document.querySelector('#share-modal .modal-close');
+    if (el) el.focus();
+  }, 30);
+}
+
+function closeShareModal() {
+  document.getElementById('share-modal').style.display = 'none';
+  const back = linkCtx && linkCtx.returnFocus;
+  linkCtx = null;
+  try { if (back && back.isConnected && typeof back.focus === 'function') back.focus(); } catch { /* best effort */ }
+}
+
+// Einfache Focus-Trap fuer den Verlinken-Dialog (Tab/Shift+Tab bleiben im Dialog).
+document.addEventListener('keydown', e => {
+  if (e.key !== 'Tab') return;
+  const modal = document.getElementById('share-modal');
+  if (!modal || modal.style.display === 'none') return;
+  const focusable = Array.from(modal.querySelectorAll('input:not(:disabled), button:not(:disabled)'));
+  if (focusable.length === 0) return;
+  const first = focusable[0], last = focusable[focusable.length - 1];
+  if (e.shiftKey && document.activeElement === first) { e.preventDefault(); last.focus(); }
+  else if (!e.shiftKey && document.activeElement === last) { e.preventDefault(); first.focus(); }
+  else if (!modal.contains(document.activeElement)) { e.preventDefault(); first.focus(); }
+});
 
 async function saveShareModal() {
-  const targetMeetingId = document.getElementById('share-target-meeting').value;
+  if (!linkCtx) return;
+  const ctx = linkCtx;
   const errEl = document.getElementById('share-error');
   errEl.style.display = 'none';
-  if (!targetMeetingId) return;
+  const target = selectedLinkTarget();
+  const mode = selectedLinkMode();
+  if (!target || !mode) return;   // Eingabevalidierung: Ziel UND Art muessen gewaehlt/zulaessig sein
+  const needPrivate = !!(target.type === 'meeting' && (ctx.item.isPrivate === true || ctx.forcePrivate));
+  if (needPrivate && !document.getElementById('link-private-confirm').checked) return;
+  const body = {
+    mode,
+    target: target.type === 'todos' ? { type: 'todos' } : { type: 'meeting', meetingId: target.meetingId },
+    clientToken: ctx.token,
+  };
+  if (needPrivate) body.confirmPrivate = true;
   setBusy('share-save-btn', true);
   try {
-    await api('POST', `/meetings/${shareMid}/topics/${shareTid}/share`, { targetMeetingId });
-    await loadMeetings();
-    closeShareModal(); render();
-    toast('Thema erfolgreich geteilt');
-  } catch(e) { errEl.textContent = e.message; errEl.style.display = ''; }
-  finally { setBusy('share-save-btn', false); }
+    await api('POST', `/items/${ctx.refType}/${ctx.refId}/placements`, body);
+    closeShareModal();
+    try { await refreshAfterLinkAction(); } catch { /* Anzeige wird beim naechsten Laden aktualisiert */ }
+    render();
+    const word = ctx.refType === 'topic' ? 'Thema' : 'ToDo';
+    toast(mode === 'linked'
+      ? `${word} verlinkt: erscheint jetzt auch in „${target.label}“`
+      : `Kopie in „${target.label}“ angelegt`);
+  } catch (e) {
+    const info = linkErrorInfo(e, 'link', { targetName: target.label });
+    errEl.textContent = info.text;
+    errEl.style.display = '';
+    if (info.reshowPrivate) { ctx.forcePrivate = true; document.getElementById('link-private-confirm').checked = false; }
+    if (info.reload) {
+      try {
+        await refreshLinkedData(); render();
+        const again = findLinkItem(ctx.refType, ctx.refId);
+        if (linkCtx === ctx && again) {
+          ctx.item = again.item;
+          ctx.linkInfo = effectiveLinkInfo(ctx.refType, again.item, again.meetingId);
+          renderLinkTargets();
+        }
+      } catch { /* best effort */ }
+    }
+  } finally { setBusy('share-save-btn', false); if (linkCtx === ctx) onLinkFormChange(); }
+}
+
+// ── Erledigen / Wieder oeffnen / Loeschen / Loesen mit Geltungsbereich ──
+// null = abgebrochen; sonst 'here' | 'everywhere'
+async function resolveDoneScope(item) {
+  const L = TL();
+  if (!L.needsDoneScopePrompt(item && item.linkInfo)) return 'here';
+  return genericChoice(L.TEXTS.doneChoiceTitle, L.doneChoiceMessage(item.title, item.linkInfo), [
+    { label: L.TEXTS.scopeButtonDoneHere, value: 'here', kind: 'secondary' },
+    { label: L.TEXTS.scopeButtonDoneEverywhere, value: 'everywhere', kind: 'primary' },
+  ], { focus: 'first' });
+}
+async function resolveReopenScope(item) {
+  const L = TL();
+  if (!L.needsReopenScopePrompt(item && item.linkInfo)) return 'here';
+  return genericChoice(L.TEXTS.reopenChoiceTitle, L.reopenChoiceMessage(item.title, item.linkInfo), [
+    { label: L.TEXTS.scopeButtonReopenHere, value: 'here', kind: 'secondary' },
+    { label: L.TEXTS.scopeButtonReopenEverywhere, value: 'everywhere', kind: 'primary' },
+  ], { focus: 'first' });
+}
+
+// Kontextzeile im Ergebnis-Dialog ("Gilt fuer ...", nur bei verknuepftem Item)
+function applyCompleteScopeLine(item, scope) {
+  const line = document.getElementById('c-scope-line');
+  const hint = document.getElementById('c-scope-hint');
+  if (!line || !hint) return;
+  if (!isLinkedItem(item)) { line.style.display = 'none'; hint.style.display = 'none'; return; }
+  const L = TL();
+  if (scope === 'everywhere') {
+    const activeCount = 1 + L.alsoInEntries(item.linkInfo).filter(e => !e.archived).length;
+    line.textContent = `Gilt für: überall (${activeCount} Stellen)`;
+    hint.style.display = '';
+  } else {
+    line.textContent = `Gilt für: nur „${L.currentLabel(item.linkInfo)}“`;
+    hint.style.display = 'none';
+  }
+  line.style.display = '';
+}
+
+// Loeschen bei verknuepftem Item: Stufe 1 (genericChoice), bei "Ueberall" Stufe 2.
+async function runLinkedDelete(refType, item, urlBase) {
+  const L = TL();
+  const li = item.linkInfo;
+  const choice = await genericChoice(L.deleteChoiceTitle(item.title), L.deleteChoiceMessage(refType, li), [
+    { label: L.TEXTS.scopeButtonDeleteHere, value: 'here', kind: 'secondary' },
+    { label: L.TEXTS.scopeButtonDeleteEverywhere, value: 'everywhere', kind: 'danger' },
+  ], { focus: 'cancel' });
+  if (choice !== 'here' && choice !== 'everywhere') return;
+  if (choice === 'everywhere') {
+    const ok = await genericConfirm(L.deleteChoiceTitle(item.title), L.deleteEverywhereConfirmMessage(item.title, li),
+      L.TEXTS.scopeButtonDeleteEverywhereFinal, L.TEXTS.cancelButton, { danger: true, focus: 'cancel' });
+    if (!ok) return;
+  }
+  const hereLabel = L.currentLabel(li);
+  const others = L.alsoInEntries(li).map(e => e.label);
+  try {
+    await api('DELETE', `${urlBase}?scope=${choice}`);
+    await refreshAfterLinkAction();
+    render();
+    toast(choice === 'everywhere'
+      ? `„${item.title}“ überall gelöscht.`
+      : `Aus „${hereLabel}“ entfernt. Weiterhin vorhanden in: ${others.join(', ')}.`);
+  } catch (e) { await handleLinkActionError(e, 'delete'); }
+}
+
+async function confirmUnlinkItem(refType, refId) {
+  const found = findLinkItem(refType, refId);
+  if (!found) return;
+  const L = TL();
+  const item = found.item;
+  if (!L.canUnlink(item.linkInfo)) return;
+  const ok = await genericConfirm(L.TEXTS.unlinkConfirmTitle, L.unlinkConfirmMessage(item.title, item.linkInfo),
+    L.TEXTS.scopeButtonUnlink, L.TEXTS.cancelButton, { focus: 'cancel' });
+  if (!ok) return;
+  try {
+    await api('POST', `/items/${refType}/${refId}/unlink`, {});
+    await refreshAfterLinkAction();
+    render();
+    toast(`Verknüpfung gelöst. „${item.title}“ ist hier jetzt eine eigene Kopie.`);
+  } catch (e) { await handleLinkActionError(e, 'unlink'); }
+}
+
+// ── Migrations-Einmalhinweis (S8) ────────────────────────────
+const LINKS_MIGRATION_NOTICE_KEY = 'ts.links.migrationNoticeSeen';
+
+function maybeShowLinksMigrationNotice() {
+  const ls = getNavLocalStorage();
+  if (!ls) return;
+  try { if (ls.getItem(LINKS_MIGRATION_NOTICE_KEY) === '1') return; } catch { return; }
+  // Nur zeigen, wenn es ueberhaupt verknuepfte Items gibt (Migration hat etwas bewirkt).
+  const anyLinked = todos.some(isLinkedItem) || meetings.some(m => (m.topics || []).some(isLinkedItem));
+  if (!anyLinked) return;
+  if (document.getElementById('links-migration-banner')) return;
+  const main = document.getElementById('main-content');
+  if (!main || !main.parentNode) return;
+  const banner = document.createElement('div');
+  banner.id = 'links-migration-banner';
+  banner.className = 'links-migration-banner';
+  banner.setAttribute('role', 'status');
+  const text = document.createElement('span');
+  text.textContent = (window.ThreadLinks ? ThreadLinks.TEXTS.migrationNotice : '') + ' ';
+  const help = document.createElement('a');
+  help.href = '#'; help.textContent = 'Mehr in der Hilfe';
+  help.addEventListener('click', ev => { ev.preventDefault(); openHelp(); });
+  text.appendChild(help);
+  const close = document.createElement('button');
+  close.type = 'button'; close.className = 'btn btn-secondary btn-sm';
+  close.textContent = (window.ThreadLinks ? ThreadLinks.TEXTS.migrationNoticeDismiss : 'Hinweis schließen');
+  close.setAttribute('aria-label', close.textContent);
+  close.addEventListener('click', () => {
+    try { ls.setItem(LINKS_MIGRATION_NOTICE_KEY, '1'); } catch { /* ignorieren */ }
+    banner.remove();
+  });
+  banner.appendChild(text); banner.appendChild(close);
+  main.parentNode.insertBefore(banner, main);
 }
 
 // ── Advance date ─────────────────────────────────────────────
@@ -5284,29 +5690,25 @@ function confirmDeleteUser(id, name) {
 function confirmDelete(type, ...args) {
   if (type !== 'topic') return; // defensiv: unbekannter/entfallener Typ, keine Aktion
   const t = getTopic(args[0], args[1]);
-  const isShared = !!t?.groupId;
+  // Verknuepftes Item: Geltungsbereich-Abfrage (nur hier / ueberall), siehe runLinkedDelete().
+  if (isLinkedItem(t)) { runLinkedDelete('topic', t, `/meetings/${args[0]}/topics/${args[1]}`); return; }
   confirmCallback = async () => {
     try {
       await api('DELETE', `/meetings/${args[0]}/topics/${args[1]}`);
-      if (isShared) {
-        await loadMeetings();
-      } else {
-        const m = getMeeting(args[0]);
-        if (m) m.topics = m.topics.filter(x => x.id !== args[1]);
-      }
+      const m = getMeeting(args[0]);
+      if (m) m.topics = m.topics.filter(x => x.id !== args[1]);
       render(); toast('Thema gelöscht');
     } catch(e) { toast(e.message, 'error'); }
   };
   document.getElementById('confirm-title').textContent   = 'Thema löschen?';
-  document.getElementById('confirm-message').textContent = isShared
-    ? `„${t?.title}" wird aus diesem Meeting entfernt. In anderen Meetings bleibt das Thema erhalten.`
-    : `„${t?.title}" wird unwiderruflich gelöscht.`;
+  document.getElementById('confirm-message').textContent = `„${t?.title}" wird unwiderruflich gelöscht.`;
   document.getElementById('confirm-dialog').style.display = 'flex';
 }
 
 function closeConfirm() {
   document.getElementById('confirm-dialog').style.display = 'none';
   confirmCallback = null;
+  confirmCallbackAlt = null;
   // Sicherheitsfix (Security Review, Mittel, Fund 3): Label-/Klassen-Cleanup
   // von genericConfirm() bei JEDEM Schließen des Dialogs ausführen (Button-
   // Klick, Escape, oder ein sonstiger Programmaufruf) — nicht nur, wenn einer
@@ -5317,6 +5719,52 @@ function closeConfirm() {
   if (confirmCleanup) { const fn = confirmCleanup; confirmCleanup = null; fn(); }
 }
 async function executeConfirm() { const cb = confirmCallback; closeConfirm(); if (cb) await cb(); }
+async function executeConfirmAlt() { const cb = confirmCallbackAlt; closeConfirm(); if (cb) await cb(); }
+
+// Verlinkungskonzept (W2): Auswahldialog mit bis zu zwei Aktionen plus
+// "Abbrechen" - Erweiterung des bestehenden #confirm-dialog/genericConfirm()
+// (kein neues Dialog-Markup, gleiche Cleanup-/Escape-Logik ueber closeConfirm()).
+// choices: [{ label, value, kind?: 'primary'|'danger'|'secondary' }] (1-2 Eintraege,
+// DOM-Reihenfolge = Abbrechen | choices[0] | choices[1]).
+// opts.focus: 'cancel' (Default, nicht-destruktiv fuer Loeschen/Loesen) | 'first'
+// (Erledigen/Oeffnen: "Nur hier ..."). Resolve: value | null (Abbrechen/Escape).
+function genericChoice(title, message, choices, opts) {
+  const list = Array.isArray(choices) ? choices.slice(0, 2) : [];
+  const focusTarget = (opts && opts.focus === 'first') ? 'first' : 'cancel';
+  const kindClass = k => (k === 'danger' ? 'btn btn-danger' : (k === 'secondary' ? 'btn btn-secondary' : 'btn btn-primary'));
+  return new Promise(resolve => {
+    document.getElementById('confirm-title').textContent = title;
+    document.getElementById('confirm-message').textContent = message;
+    const actions = document.querySelector('#confirm-dialog .confirm-actions');
+    const cancelBtn = actions.children[0];
+    const firstBtn = actions.children[1];
+    const altBtn = actions.children[2];
+    const origCancelText = cancelBtn.textContent, origFirstText = firstBtn.textContent;
+    const origFirstClass = firstBtn.className, origAltClass = altBtn.className;
+    cancelBtn.textContent = (window.ThreadLinks && ThreadLinks.TEXTS.cancelButton) || 'Abbrechen';
+    firstBtn.textContent = list[0] ? list[0].label : '';
+    firstBtn.className = kindClass(list[0] && list[0].kind);
+    firstBtn.style.display = list[0] ? '' : 'none';
+    altBtn.textContent = list[1] ? list[1].label : '';
+    altBtn.className = kindClass(list[1] && list[1].kind);
+    altBtn.style.display = list[1] ? '' : 'none';
+    confirmCleanup = () => {
+      cancelBtn.textContent = origCancelText;
+      firstBtn.textContent = origFirstText;
+      firstBtn.className = origFirstClass;
+      firstBtn.style.display = '';
+      altBtn.textContent = '';
+      altBtn.className = origAltClass;
+      altBtn.style.display = 'none';
+      cancelBtn.onclick = () => closeConfirm();
+    };
+    confirmCallback = async () => { resolve(list[0] ? list[0].value : null); };
+    confirmCallbackAlt = async () => { resolve(list[1] ? list[1].value : null); };
+    cancelBtn.onclick = () => { closeConfirm(); resolve(null); cancelBtn.onclick = () => closeConfirm(); };
+    document.getElementById('confirm-dialog').style.display = 'flex';
+    (focusTarget === 'first' ? firstBtn : cancelBtn).focus();
+  });
+}
 
 // Generische Promise-basierte Bestätigung mit anpassbaren Button-Labels (nutzt
 // den bestehenden confirm-dialog, stellt Standard-Labels/-Klassen danach wieder her).
@@ -5401,6 +5849,7 @@ function overlayClick(e, id) {
   if (id === 'theme-link-modal') { closeThemeLinkModal(); return; }
   if (id === 'contact-modal') { closeContactModal(); return; }
   if (id === 'backup-modal') { closeBackupPanel(); return; }
+  if (id === 'share-modal') { closeShareModal(); return; }
   modal.style.display = 'none';
 }
 
@@ -7139,8 +7588,9 @@ document.addEventListener('keydown', e => {
     // eigenen Schließ-Pfad teil: theme-link-modal muss `onClosed()`
     // zuverlässig auslösen (siehe openThemeLinkModal), contact-modal muss
     // die gemountete TSContacts-Detailansicht destroy()en.
-    ['meeting-modal','complete-modal','pw-modal','admin-modal','edit-user-modal','share-modal','theme-edit-modal','theme-delete-modal','theme-move-modal','knowledge-modal','move-modal','ai-settings-modal','ai-brief-modal','ai-capture-modal','stack-push-modal','stack-pop-modal','pop-drift-modal','stack-note-modal','frame-detail-modal','quick-push-modal','knowledge-quick-modal','export-modal']
+    ['meeting-modal','complete-modal','pw-modal','admin-modal','edit-user-modal','theme-edit-modal','theme-delete-modal','theme-move-modal','knowledge-modal','move-modal','ai-settings-modal','ai-brief-modal','ai-capture-modal','stack-push-modal','stack-pop-modal','pop-drift-modal','stack-note-modal','frame-detail-modal','quick-push-modal','knowledge-quick-modal','export-modal']
       .forEach(id => { const el = document.getElementById(id); if (el) el.style.display = 'none'; });
+    if (document.getElementById('share-modal').style.display !== 'none') closeShareModal();
     if (document.getElementById('todo-modal').style.display !== 'none') closeTodoModal();
     if (document.getElementById('topic-modal').style.display !== 'none') requestCloseTopicModal();
     if (document.getElementById('theme-link-modal').style.display !== 'none') closeThemeLinkModal();
@@ -7198,6 +7648,7 @@ initRtToolbar('kq-content-tb', 'kq-content', { imageButton: true });
     await Promise.all([loadMeetings(), loadTodos(), loadThemes(), loadContacts(), loadKnowledgePages(), loadAiSettings(), loadStack()]);
     await loadDrift();
     showApp(); render();
+    maybeShowLinksMigrationNotice();
     loadMomentumBadge().then(render);
     startSnoozeWakeupsPolling();
   } catch { showLogin(); }
@@ -7415,7 +7866,7 @@ function _renderSearchResults(groups, tokens) {
       } else if (g.type === 'topic') {
         const { topic: t, meeting: m } = item;
         title   = _hl(t.title, tokens);
-        context = escHtml(m.title);
+        context = escHtml(m.title) + (isLinkedItem(t) ? ` · Stellen: ${escHtml(TL().placementNames(t.linkInfo))}` : '');
         const snipSrc = [t.description, t.result].find(f => {
           const p = stripHtmlForSearch(f||'');
           return tokens.filter(tk=>!tk.negate).some(tk=>p.toLowerCase().includes(tk.text));
@@ -7427,7 +7878,7 @@ function _renderSearchResults(groups, tokens) {
       } else if (g.type === 'todo') {
         const t = item;
         title   = _hl(t.title, tokens);
-        context = t.dueDate ? `Fällig: ${fmtDateOnly(t.dueDate)}` : '';
+        context = [t.dueDate ? `Fällig: ${fmtDateOnly(t.dueDate)}` : '', isLinkedItem(t) ? `Stellen: ${TL().placementNames(t.linkInfo)}` : ''].filter(Boolean).map(x => escHtml(x)).join(' · ');
         const snipSrc = [t.description, t.result].find(f => {
           const p = stripHtmlForSearch(f||'');
           return tokens.filter(tk=>!tk.negate).some(tk=>p.toLowerCase().includes(tk.text));

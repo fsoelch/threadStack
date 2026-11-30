@@ -281,13 +281,108 @@
     return errorInfo(code, ctx).text;
   }
 
+  // ---- Dialog-/Button-Texte (WORT FUER WORT identisch zu iOS LinkLogic.swift) --
+
+  function placementLabel(p) {
+    if (p.location === 'todos') return TODOS_LABEL;
+    return p.meetingTitle ? p.meetingTitle : 'Meeting';
+  }
+
+  // "Meeting A, Meeting B, Meine ToDos" (alle gueltigen Ablagen, Server-Reihenfolge)
+  function placementNames(linkInfo) {
+    return normalize(linkInfo).placements.map(placementLabel).join(', ');
+  }
+
+  // refType: 'topic' | 'todo'
+  function linkDialogTitle(refType) {
+    return refType === 'topic' ? 'Thema verlinken' : 'ToDo verlinken';
+  }
+
+  function doneChoiceMessage(title, linkInfo) {
+    var n = normalize(linkInfo);
+    var here = n.current ? placementLabel(n.current) : '';
+    return '\u201e' + title + '\u201c ist an ' + n.placements.length + ' Stellen vorhanden (' +
+      placementNames(linkInfo) + '). Soll es \u00fcberall oder nur hier (\u201e' + here +
+      '\u201c) erledigt werden?';
+  }
+
+  // Zaehlt nur NICHT archivierte erledigte Stellen (UX Story 7).
+  function reopenChoiceMessage(title, linkInfo) {
+    var done = normalize(linkInfo).placements.filter(function (p) { return p.done && !p.archived; });
+    return '\u201e' + title + '\u201c ist an ' + done.length + ' Stellen erledigt (' +
+      done.map(placementLabel).join(', ') + ').';
+  }
+
+  function deleteChoiceTitle(title) {
+    return '\u201e' + title + '\u201c l\u00f6schen?';
+  }
+
+  function deleteChoiceMessage(refType, linkInfo) {
+    var word = refType === 'topic' ? 'Thema' : 'ToDo';
+    var facts = deleteDialogFacts(linkInfo);
+    return 'Dieses ' + word + ' ist an ' + facts.count + ' Stellen vorhanden: ' + placementNames(linkInfo) +
+      '. Sie k\u00f6nnen es nur hier entfernen oder \u00fcberall l\u00f6schen.';
+  }
+
+  // K2: nur Anzahl der Ablageorte + generischer Satz (keine API-Zaehler).
+  function deleteEverywhereConfirmMessage(title, linkInfo) {
+    var n = normalize(linkInfo);
+    var facts = deleteDialogFacts(linkInfo);
+    var text = '\u201e' + title + '\u201c wird an allen ' + facts.count + ' Stellen gel\u00f6scht. ' +
+      'Zwischenst\u00e4nde, Anh\u00e4nge, Ansprechpartner-Zuordnungen und KI-Zusammenfassungen werden mitgel\u00f6scht.';
+    if (facts.archivedCount > 0) {
+      var arch = null;
+      for (var i = 0; i < n.placements.length; i++) {
+        if (n.placements[i].archived) { arch = n.placements[i]; break; }
+      }
+      if (arch) {
+        text += ' Auch die Ansicht im archivierten Meeting \u201e' + placementLabel(arch) + '\u201c geht verloren.';
+      }
+    }
+    return text + ' Das kann nicht r\u00fcckg\u00e4ngig gemacht werden.';
+  }
+
+  function unlinkConfirmMessage(title, linkInfo) {
+    var n = normalize(linkInfo);
+    var here = n.current ? placementLabel(n.current) : '';
+    var others = n.others.map(placementLabel).join(', ');
+    return '\u201e' + title + '\u201c wird in \u201e' + here + '\u201c zu einer eigenen Kopie. ' +
+      'Danach wirken \u00c4nderungen nicht mehr in den anderen Stellen (' + others + '). ' +
+      'Zwischenst\u00e4nde und Anh\u00e4nge bleiben am bisherigen gemeinsamen Item; die neue Kopie startet ohne sie. ' +
+      'Die Kopie \u00fcbernimmt Titel, Beschreibung, Topic-Zuweisungen und Ansprechpartner. ' +
+      'Die Kopie startet offen, ohne Ergebnis.';
+  }
+
   var TEXTS = {
     allPlacesTaken: 'Bereits an allen Stellen vorhanden.',
-    offlineGate: 'Offline nicht m\u00f6glich. Verlinken, Erledigen und L\u00f6schen brauchen eine Verbindung.',
-    notSynced: 'Noch nicht synchronisiert. Verlinken ist m\u00f6glich, sobald das Item hochgeladen wurde.'
+    doneChoiceTitle: 'Wo erledigen?',
+    reopenChoiceTitle: 'Wo wieder \u00f6ffnen?',
+    unlinkConfirmTitle: 'Verkn\u00fcpfung l\u00f6sen?',
+    scopeButtonDoneHere: 'Nur hier erledigen',
+    scopeButtonDoneEverywhere: '\u00dcberall erledigen',
+    scopeButtonReopenHere: 'Nur hier \u00f6ffnen',
+    scopeButtonReopenEverywhere: '\u00dcberall \u00f6ffnen',
+    scopeButtonDeleteHere: 'Nur hier entfernen',
+    scopeButtonDeleteEverywhere: '\u00dcberall l\u00f6schen',
+    scopeButtonDeleteEverywhereFinal: 'Endg\u00fcltig \u00fcberall l\u00f6schen',
+    scopeButtonUnlink: 'Verkn\u00fcpfung l\u00f6sen',
+    cancelButton: 'Abbrechen',
+    todosLabel: 'Meine ToDos',
+    currentPlaceSuffix: 'aktuelle Stelle',
+    takenPlaceSuffix: 'bereits vorhanden',
+    migrationNotice: 'Geteilte Themen und als ToDo markierte Themen sind jetzt \u201everkn\u00fcpfte Items\u201c. Sie erkennen sie an der Zeile \u201eAuch in: ...\u201c. Ihre Daten sind unver\u00e4ndert.',
+    migrationNoticeDismiss: 'Hinweis schlie\u00dfen'
   };
 
+  function isLinked(linkInfo) { return normalize(linkInfo).linked; }
+  function currentLabel(linkInfo) {
+    var n = normalize(linkInfo);
+    return n.current ? placementLabel(n.current) : '';
+  }
+
   var api = {
+    isLinked: isLinked,
+    currentLabel: currentLabel,
     TEXTS: TEXTS,
     availableTargets: availableTargets,
     needsDoneScopePrompt: needsDoneScopePrompt,
@@ -300,6 +395,15 @@
     notificationKey: notificationKey,
     errorInfo: errorInfo,
     errorText: errorText,
+    placementLabel: placementLabel,
+    placementNames: placementNames,
+    linkDialogTitle: linkDialogTitle,
+    doneChoiceMessage: doneChoiceMessage,
+    reopenChoiceMessage: reopenChoiceMessage,
+    deleteChoiceTitle: deleteChoiceTitle,
+    deleteChoiceMessage: deleteChoiceMessage,
+    deleteEverywhereConfirmMessage: deleteEverywhereConfirmMessage,
+    unlinkConfirmMessage: unlinkConfirmMessage,
     TODOS_LABEL: TODOS_LABEL
   };
 

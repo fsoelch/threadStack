@@ -716,7 +716,8 @@ textarea.form-control { resize:vertical; min-height:80px; line-height:1.55; }
 }
 .confirm-box h3 { font-size:1rem; font-weight:700; margin-bottom:.5rem; letter-spacing:-.02em; }
 .confirm-box p  { font-size:.875rem; color:var(--text-muted); margin-bottom:1.5rem; line-height:1.55; }
-.confirm-actions { display:flex; gap:.5rem; justify-content:flex-end; }
+.confirm-actions { display:flex; gap:.5rem; justify-content:flex-end; flex-wrap:wrap; }
+@media (max-width:480px) { .confirm-actions { flex-direction:column; } .confirm-actions .btn { width:100%; justify-content:center; } }
 
 /* ─── Toast ──────────────────────────────────────────────────── */
 #toast-container {
@@ -956,20 +957,64 @@ textarea.form-control { resize:vertical; min-height:80px; line-height:1.55; }
 .due-badge.due-today { background:#fef3c7; color:#92400e; border-color:#fde68a; }
 .due-badge.due-overdue { background:#fee2e2; color:#b91c1c; border-color:#fecaca; }
 
-/* ─── Shared-topic group chips ───────────────────────────────── */
-.topic-group-chips {
-  display:flex; flex-wrap:wrap; gap:.375rem;
+/* ─── Verlinkungskonzept: "Auch in"-Zeile (Chips als <button>) ── */
+.topic-group-chips, .linked-places {
+  display:flex; flex-wrap:wrap; align-items:center; gap:.375rem;
   margin:.5rem 0 0 1.75rem;
 }
+.linked-places-label { font-size:.6875rem; font-weight:600; color:var(--text-muted); }
 .topic-group-chip {
   display:inline-flex; align-items:center; gap:.25rem;
   padding:.15rem .5rem; border-radius:100px; font-size:.6875rem; font-weight:500;
   background:var(--primary-light); color:var(--primary);
-  border:1px solid rgba(99,102,241,.2); cursor:pointer;
+  border:1px solid rgba(99,102,241,.2); cursor:pointer; font-family:inherit;
   transition:background .1s; user-select:none;
 }
 .topic-group-chip:hover { background:#dde4ff; }
+.topic-group-chip:focus-visible { outline:2px solid var(--primary); outline-offset:2px; }
 .topic-group-chip.done-chip { background:var(--green-light); color:var(--green); border-color:var(--green-ring); }
+.topic-group-chip.archived-chip { border-style:dashed; }
+.topic-group-chip[aria-disabled="true"] { cursor:default; opacity:.85; }
+.topic-group-chip .chip-dot { width:7px; height:7px; border-radius:50%; display:inline-block; flex:none; }
+.linked-places-more { background:transparent; color:var(--text-muted); border-style:dashed; }
+.only-here-done-badge {
+  display:inline-flex; align-items:center; gap:.25rem; font-size:.6875rem; font-weight:600;
+  padding:.1rem .45rem; border-radius:100px; background:var(--green-light); color:var(--green);
+  border:1px solid var(--green-ring);
+}
+.topic-card.link-highlight { box-shadow:0 0 0 2px var(--primary); transition:box-shadow .2s; }
+@media (prefers-reduced-motion: reduce) { .topic-card.link-highlight { transition:none; } }
+.sr-only {
+  position:absolute; width:1px; height:1px; padding:0; margin:-1px; overflow:hidden;
+  clip:rect(0,0,0,0); white-space:nowrap; border:0;
+}
+.archive-linked-note { font-size:.75rem; color:var(--text-muted); margin:.375rem 0 0 1.75rem; }
+
+/* ─── Verlinken-Dialog (#share-modal in-place erweitert) ─────── */
+.link-fieldset { border:none; padding:0; margin:0 0 1rem 0; min-width:0; }
+.link-fieldset legend { font-size:.8125rem; font-weight:600; padding:0; margin-bottom:.375rem; }
+.link-option {
+  display:flex; align-items:flex-start; gap:.5rem; padding:.5rem .625rem; margin-bottom:.25rem;
+  border:1px solid var(--border); border-radius:var(--r-md); cursor:pointer; font-size:.875rem;
+}
+.link-option input { margin-top:.2rem; }
+.link-option.disabled { opacity:.65; cursor:not-allowed; background:var(--bg); }
+.link-option .link-option-text { display:flex; flex-direction:column; gap:.125rem; }
+.link-option .link-option-desc { font-size:.75rem; color:var(--text-muted); line-height:1.45; }
+.link-option .chip-dot { width:9px; height:9px; border-radius:50%; display:inline-block; margin-right:.375rem; }
+.link-private-box {
+  border:1px solid #fde68a; background:#fffbeb; color:#92400e; border-radius:var(--r-md);
+  padding:.625rem .75rem; font-size:.8125rem; margin-bottom:1rem;
+}
+.link-private-box label { display:flex; gap:.5rem; align-items:center; margin-top:.5rem; font-weight:600; }
+
+/* ─── Migrations-Einmalhinweis (S8) ───────────────────────────── */
+.links-migration-banner {
+  display:flex; align-items:flex-start; gap:.75rem; padding:.625rem .875rem; margin:.5rem 1rem 0;
+  border:1px solid rgba(99,102,241,.25); background:var(--primary-light); color:var(--text);
+  border-radius:var(--r-md); font-size:.8125rem; line-height:1.5;
+}
+.links-migration-banner button { margin-left:auto; flex:none; }
 
 /* ─── Theme chips & nav ──────────────────────────────────────── */
 .theme-chips {
@@ -1244,7 +1289,7 @@ mark.search-hit {
   .btn-icon { min-width:32px; justify-content:center; }
 
   /* Group chips: no left indent on mobile */
-  .topic-group-chips { margin-left:0; }
+  .topic-group-chips, .linked-places { margin-left:0; }
   .todo-meeting-chip { margin-left:0; }
   .theme-chips { margin-left:0; }
 
@@ -1837,12 +1882,14 @@ details.more-details-native .form-group:last-child { margin-bottom:.5rem; }
 <script defer src="/assets/contacts.js"></script>
 <link rel="stylesheet" href="/assets/momentum.css">
 <script defer src="/assets/momentum.js"></script>
+<script defer src="/assets/links.js"></script>
 <link rel="stylesheet" href="/assets/backup.css">
 <script defer src="/assets/backup.js"></script>
 </head>
 <body>
 
 <div id="toast-container" aria-live="polite" aria-atomic="false"></div>
+<div id="link-live" class="sr-only" aria-live="polite" aria-atomic="true"></div>
 
 <!-- ── Login ──────────────────────────────────────────────────── -->
 <div id="login-screen" style="display:none">
@@ -2062,6 +2109,18 @@ details.more-details-native .form-group:last-child { margin-bottom:.5rem; }
       <details class="more-details-native" id="t-more-details">
         <summary id="t-more-details-summary">Weitere Details</summary>
         <div class="form-group">
+          <label class="form-label"><svg xmlns="http://www.w3.org/2000/svg" width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" style="vertical-align:-.1em;margin-right:3px"><rect x="3" y="4" width="18" height="18" rx="2"/><line x1="16" y1="2" x2="16" y2="6"/><line x1="8" y1="2" x2="8" y2="6"/><line x1="3" y1="10" x2="21" y2="10"/></svg>Fällig am <span class="opt">(optional)</span></label>
+          <input type="date" class="form-control" id="t-due">
+          <div class="form-hint">Bis zu diesem Datum erledigen — gilt an allen Stellen, an denen das Thema verlinkt ist.</div>
+        </div>
+        <div class="form-group">
+          <div class="toggle-row" style="margin:0">
+            <span class="toggle-label" style="font-size:.8125rem;color:var(--text-muted)">🔒 Privat</span>
+            <label class="toggle"><input type="checkbox" id="t-private"><span class="toggle-slider"></span></label>
+          </div>
+          <div class="form-hint" style="margin-top:.25rem">Nur für dich sichtbar — gilt an allen Stellen, an denen das Thema verlinkt ist.</div>
+        </div>
+        <div class="form-group">
           <label class="form-label"><svg xmlns="http://www.w3.org/2000/svg" width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" style="vertical-align:-.1em;margin-right:3px"><path d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z"/></svg>Schlafen bis <span class="opt">(optional)</span></label>
           <input type="date" class="form-control" id="t-snooze" onchange="onTopicSnoozeChange()">
           <div class="toggle-row" style="margin-top:.5rem">
@@ -2114,6 +2173,7 @@ details.more-details-native .form-group:last-child { margin-bottom:.5rem; }
       <button class="modal-close" onclick="closeCompleteModal()">×</button>
     </div>
     <div class="modal-body">
+      <p id="c-scope-line" class="complete-scope" role="status" style="display:none;font-size:.8125rem;font-weight:600;margin-bottom:.75rem"></p>
       <div class="form-group">
         <label class="form-label" style="display:flex; align-items:center; justify-content:space-between">
           <span>Ergebnis / Antwort <span class="opt">(optional)</span></span>
@@ -2129,6 +2189,7 @@ details.more-details-native .form-group:last-child { margin-bottom:.5rem; }
         <label class="form-label">Datum &amp; Uhrzeit</label>
         <input type="datetime-local" class="form-control" id="c-date">
       </div>
+      <p id="c-scope-hint" class="form-hint" style="display:none">Dieses Ergebnis wird an allen Stellen eingetragen.</p>
     </div>
     <div class="modal-footer">
       <button class="btn btn-secondary" onclick="closeCompleteModal()">Abbrechen</button>
@@ -2387,28 +2448,44 @@ details.more-details-native .form-group:last-child { margin-bottom:.5rem; }
   </div>
 </div>
 
-<!-- ── Share Modal ─────────────────────────────────────────────── -->
+<!-- ── Verlinken-Dialog (ehemals Share Modal, in-place erweitert; K3) ─────── -->
 <div id="share-modal" class="modal-overlay" style="display:none" onclick="overlayClick(event,'share-modal')">
-  <div class="modal" style="width:460px" onclick="event.stopPropagation()">
+  <div class="modal" style="width:460px" role="dialog" aria-modal="true" aria-labelledby="share-modal-title" onclick="event.stopPropagation()">
     <div class="modal-header">
-      <h2>Thema teilen</h2>
-      <button class="modal-close" onclick="closeShareModal()">×</button>
+      <h2 id="share-modal-title">Thema verlinken</h2>
+      <button class="modal-close" aria-label="Schließen" onclick="closeShareModal()">×</button>
     </div>
     <div class="modal-body">
-      <p style="font-size:.875rem;color:var(--text-muted);margin-bottom:1rem;line-height:1.55">
-        Fügen Sie dieses Thema zu einem weiteren Meeting hinzu.
-        Titel und Beschreibung werden in allen Meetings synchronisiert —
-        das Ergebnis bleibt pro Meeting separat.
-      </p>
-      <div class="form-group">
-        <label class="form-label">Meeting auswählen</label>
-        <select class="form-control" id="share-target-meeting"></select>
+      <p id="share-modal-info" style="font-size:.875rem;color:var(--text-muted);margin-bottom:1rem;line-height:1.55"></p>
+      <div id="link-empty" role="status" style="display:none;font-size:.875rem;margin-bottom:1rem"></div>
+      <fieldset class="link-fieldset" id="link-target-fieldset">
+        <legend>Wohin?</legend>
+        <div id="link-target-list"></div>
+      </fieldset>
+      <fieldset class="link-fieldset" id="link-mode-fieldset">
+        <legend>Wie soll es dort erscheinen?</legend>
+        <label class="link-option">
+          <input type="radio" name="link-mode" value="copy" onchange="onLinkFormChange()">
+          <span class="link-option-text"><strong>Als Kopie anlegen</strong>
+            <span class="link-option-desc">Eine eigenständige Kopie. Spätere Änderungen wirken nicht auf das Original (und umgekehrt).</span>
+            <span class="link-option-desc">Übernommen werden Titel, Beschreibung, Topic-Zuweisungen und Ansprechpartner. Zwischenstände, Anhänge, Ergebnis und Schlafen-bis werden nicht kopiert.</span></span>
+        </label>
+        <label class="link-option">
+          <input type="radio" name="link-mode" value="linked" onchange="onLinkFormChange()">
+          <span class="link-option-text"><strong>Verknüpft anzeigen</strong>
+            <span class="link-option-desc">Ein einziges Item an mehreren Stellen. Änderungen sind überall sichtbar. Erledigen und Löschen können Sie später pro Stelle oder überall.</span></span>
+        </label>
+      </fieldset>
+      <div id="link-private-box" class="link-private-box" style="display:none">
+        <span aria-hidden="true">⚠</span> <span id="link-private-text"></span>
+        <label><input type="checkbox" id="link-private-confirm" onchange="onLinkFormChange()"> Ja, trotzdem dort anzeigen</label>
       </div>
-      <div id="share-error" class="form-error" style="display:none"></div>
+      <div id="share-error" class="form-error" role="alert" style="display:none"></div>
     </div>
     <div class="modal-footer">
       <button class="btn btn-secondary" onclick="closeShareModal()">Abbrechen</button>
-      <button class="btn btn-primary" id="share-save-btn" onclick="saveShareModal()">🔗 Teilen</button>
+      <button class="btn btn-primary" id="share-save-btn" onclick="saveShareModal()" disabled aria-describedby="link-save-hint">🔗 Verlinken</button>
+      <span id="link-save-hint" class="sr-only">Bitte Ziel und Art wählen.</span>
     </div>
   </div>
 </div>
@@ -3226,6 +3303,7 @@ details.more-details-native .form-group:last-child { margin-bottom:.5rem; }
     <div class="confirm-actions">
       <button class="btn btn-secondary" onclick="closeConfirm()">Abbrechen</button>
       <button class="btn btn-danger" onclick="executeConfirm()">Löschen</button>
+      <button class="btn btn-primary" id="confirm-alt-btn" style="display:none" onclick="executeConfirmAlt()"></button>
     </div>
   </div>
 </div>
@@ -3374,8 +3452,8 @@ details.more-details-native .form-group:last-child { margin-bottom:.5rem; }
           <p>Über das <strong>⋯</strong>-Menü des Themas wählen Sie <em>Schlafen bis …</em> und ein Datum. Das Thema verschwindet aus der offenen Liste und erscheint am gewählten Tag automatisch wieder.</p>
           <h3>Reihenfolge ändern</h3>
           <p>Themen lassen sich per <strong>Drag &amp; Drop</strong> innerhalb eines Meetings umsortieren. Der Anfasser (⠿) erscheint links beim Hover über ein Thema. Die Reihenfolge wird sofort gespeichert.</p>
-          <h3>Thema teilen</h3>
-          <p>Ein Thema kann in mehreren Meetings gleichzeitig erscheinen (<em>In weiterem Meeting teilen</em> im ⋯-Menü). Änderungen sind in allen Meetings sichtbar.</p>
+          <h3>Items verlinken</h3>
+          <p>Ein Thema oder ToDo kann an mehreren Stellen erscheinen (⋯-Menü &gt; Verlinken). Sie wählen, ob eine eigenständige Kopie entsteht oder ob dasselbe Item verknüpft angezeigt wird. Ein verknüpftes Item gibt es nur einmal: Titel, Beschreibung, Zwischenstände, Anhänge, Topic-Zuweisungen und Ansprechpartner sind überall gleich. Erledigen und Löschen können Sie überall oder nur an dieser Stelle. Eine Kopie ist dagegen unabhängig. Mit „Verknüpfung lösen“ wird aus einem verknüpften Item an einer Stelle eine Kopie.</p>
           <div class="help-tip"><strong>Schlafend:</strong> Themen, die noch nicht besprochen werden sollen, schlafen legen — so halten Sie die offene Liste übersichtlich.</div>
         </div>
 
@@ -3386,7 +3464,7 @@ details.more-details-native .form-group:last-child { margin-bottom:.5rem; }
           <h3>Todo erstellen</h3>
           <ul>
             <li>In der Sidebar: Klick auf <strong>Todos</strong>, dann <strong>+ Todo</strong></li>
-            <li>Aus einem Meeting-Thema heraus: <strong>⋯ → Als Todo hinzufügen</strong></li>
+            <li>Aus einem Meeting-Thema heraus: <strong>⋯ → Verlinken</strong> und als Ziel „Meine ToDos“ wählen (siehe „Items verlinken“)</li>
           </ul>
           <h3>Fälligkeitsdatum</h3>
           <p>Jedes Todo kann ein Fälligkeitsdatum haben. In der Todo-Liste werden Aufgaben <strong>zuerst nach Fälligkeit</strong> sortiert (früheste oben), danach manuell sortierbare Aufgaben.</p>
