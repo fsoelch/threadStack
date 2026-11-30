@@ -25,7 +25,7 @@ const INDEX_HTML_PATH    = path.resolve(__dirname, '..', 'index.html');
 const APP_JS_PATH        = path.resolve(__dirname, '..', 'public', 'app.js');
 const CONTACTS_JS_PATH   = path.resolve(__dirname, '..', 'public', 'contacts.js');
 
-const RAW_INDEX_HTML = fs.readFileSync(INDEX_HTML_PATH, 'utf8');
+const RAW_INDEX_HTML = require('./web_html_helper').withLinks(fs.readFileSync(INDEX_HTML_PATH, 'utf8'));
 const INDEX_HTML = RAW_INDEX_HTML
   .replace('<script defer src="/assets/app.js"></script>',
     () => `<script>${fs.readFileSync(APP_JS_PATH, 'utf8')}</script>`)

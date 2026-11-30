@@ -2189,7 +2189,7 @@ details.more-details-native .form-group:last-child { margin-bottom:.5rem; }
         <label class="form-label">Datum &amp; Uhrzeit</label>
         <input type="datetime-local" class="form-control" id="c-date">
       </div>
-      <p id="c-scope-hint" class="form-hint" style="display:none">Dieses Ergebnis wird an allen Stellen eingetragen.</p>
+      <p id="c-scope-hint" class="form-hint" style="display:none"></p>
     </div>
     <div class="modal-footer">
       <button class="btn btn-secondary" onclick="closeCompleteModal()">Abbrechen</button>
@@ -2448,44 +2448,46 @@ details.more-details-native .form-group:last-child { margin-bottom:.5rem; }
   </div>
 </div>
 
-<!-- ── Verlinken-Dialog (ehemals Share Modal, in-place erweitert; K3) ─────── -->
+<!-- ── Verlinken-Dialog (ehemals Share Modal, in-place erweitert; K3) ───────
+     Alle sichtbaren Texte werden zur Laufzeit aus public/links.js (TEXTS) gesetzt
+     (data-links-text) - hier stehen bewusst keine Wortlaute. -->
 <div id="share-modal" class="modal-overlay" style="display:none" onclick="overlayClick(event,'share-modal')">
   <div class="modal" style="width:460px" role="dialog" aria-modal="true" aria-labelledby="share-modal-title" onclick="event.stopPropagation()">
     <div class="modal-header">
-      <h2 id="share-modal-title">Thema verlinken</h2>
-      <button class="modal-close" aria-label="Schließen" onclick="closeShareModal()">×</button>
+      <h2 id="share-modal-title"></h2>
+      <button class="modal-close" data-links-text="closeLabel" aria-label="Schließen" onclick="closeItemLinkModal()">×</button>
     </div>
     <div class="modal-body">
       <p id="share-modal-info" style="font-size:.875rem;color:var(--text-muted);margin-bottom:1rem;line-height:1.55"></p>
       <div id="link-empty" role="status" style="display:none;font-size:.875rem;margin-bottom:1rem"></div>
       <fieldset class="link-fieldset" id="link-target-fieldset">
-        <legend>Wohin?</legend>
+        <legend data-links-text="legendTarget"></legend>
         <div id="link-target-list"></div>
       </fieldset>
       <fieldset class="link-fieldset" id="link-mode-fieldset">
-        <legend>Wie soll es dort erscheinen?</legend>
+        <legend data-links-text="legendMode"></legend>
         <label class="link-option">
           <input type="radio" name="link-mode" value="copy" onchange="onLinkFormChange()">
-          <span class="link-option-text"><strong>Als Kopie anlegen</strong>
-            <span class="link-option-desc">Eine eigenständige Kopie. Spätere Änderungen wirken nicht auf das Original (und umgekehrt).</span>
-            <span class="link-option-desc">Übernommen werden Titel, Beschreibung, Topic-Zuweisungen und Ansprechpartner. Zwischenstände, Anhänge, Ergebnis und Schlafen-bis werden nicht kopiert.</span></span>
+          <span class="link-option-text"><strong data-links-text="modeCopyTitle"></strong>
+            <span class="link-option-desc" data-links-text="modeCopyDescription"></span>
+            <span class="link-option-desc" data-links-text="copyDetails"></span></span>
         </label>
         <label class="link-option">
           <input type="radio" name="link-mode" value="linked" onchange="onLinkFormChange()">
-          <span class="link-option-text"><strong>Verknüpft anzeigen</strong>
-            <span class="link-option-desc">Ein einziges Item an mehreren Stellen. Änderungen sind überall sichtbar. Erledigen und Löschen können Sie später pro Stelle oder überall.</span></span>
+          <span class="link-option-text"><strong data-links-text="modeLinkedTitle"></strong>
+            <span class="link-option-desc" data-links-text="modeLinkedDescription"></span></span>
         </label>
       </fieldset>
       <div id="link-private-box" class="link-private-box" style="display:none">
         <span aria-hidden="true">⚠</span> <span id="link-private-text"></span>
-        <label><input type="checkbox" id="link-private-confirm" onchange="onLinkFormChange()"> Ja, trotzdem dort anzeigen</label>
+        <label><input type="checkbox" id="link-private-confirm" onchange="onLinkFormChange()"> <span data-links-text="privateConfirmCheckbox"></span></label>
       </div>
       <div id="share-error" class="form-error" role="alert" style="display:none"></div>
     </div>
     <div class="modal-footer">
-      <button class="btn btn-secondary" onclick="closeShareModal()">Abbrechen</button>
-      <button class="btn btn-primary" id="share-save-btn" onclick="saveShareModal()" disabled aria-describedby="link-save-hint">🔗 Verlinken</button>
-      <span id="link-save-hint" class="sr-only">Bitte Ziel und Art wählen.</span>
+      <button class="btn btn-secondary" data-links-text="cancelButton" onclick="closeItemLinkModal()">Abbrechen</button>
+      <button class="btn btn-primary" id="share-save-btn" onclick="saveItemLinkModal()" disabled aria-describedby="link-save-hint">🔗</button>
+      <span id="link-save-hint" class="sr-only" data-links-text="linkSubmitHint"></span>
     </div>
   </div>
 </div>

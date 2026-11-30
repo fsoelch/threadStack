@@ -1800,6 +1800,16 @@ function handleSessionExpiry() {
   showLogin({ expired: true });
 }
 
+// Gemeinsamer Start nach Login bzw. bestehender Sitzung (App und Tests).
+async function bootstrapAfterLogin() {
+  await Promise.all([loadMeetings(), loadTodos(), loadThemes(), loadContacts(), loadKnowledgePages(), loadAiSettings(), loadStack()]);
+  await loadDrift();
+  showApp(); render();
+  maybeShowLinksMigrationNotice();
+  loadMomentumBadge().then(render);
+  startSnoozeWakeupsPolling();
+}
+
 function showApp() {
   document.getElementById('login-screen').style.display = 'none';
   document.getElementById('app').style.display = 'flex';
@@ -1874,12 +1884,7 @@ async function doLogin() {
   setBusy('login-btn', true);
   try {
     currentUser = await api('POST', '/login', { username, password });
-    await Promise.all([loadMeetings(), loadTodos(), loadThemes(), loadContacts(), loadKnowledgePages(), loadAiSettings(), loadStack()]);
-    await loadDrift();
-    showApp(); render();
-    maybeShowLinksMigrationNotice();
-    loadMomentumBadge().then(render);
-    startSnoozeWakeupsPolling();
+    await bootstrapAfterLogin();
   } catch(e) { errEl.textContent = e.message; errEl.style.display = ''; }
   finally { setBusy('login-btn', false); }
 }
@@ -2059,7 +2064,7 @@ function renderTodosNav() {
   el.innerHTML = `
     <div class="todo-nav-item ${selectedId === '__todos__' ? 'active' : ''}" onclick="selectView('__todos__')">
       <div class="todo-nav-icon">${ic('<path d="M9 12.75L11.25 15 15 9.75M21 12a9 9 0 11-18 0 9 9 0 0118 0z"/>')}</div>
-      <span class="todo-nav-label">Meine ToDos</span>
+      <span class="todo-nav-label">${escHtml(TL().TODOS_LABEL)}</span>
       ${total > 0 ? `<span class="pill pill-open">${total}</span>` : ''}
     </div>
     <button type="button" class="todo-nav-group-header" aria-expanded="${moreExpanded}" aria-controls="todos-nav-more" onclick="toggleTodosNavMore()">
@@ -2368,7 +2373,7 @@ function renderTodosView(el) {
         <div class="meeting-header-accent" style="background:var(--green)"></div>
         <div class="meeting-header-body">
           <div class="meeting-header-info">
-            <h1 class="meeting-title">Meine ToDos</h1>
+            <h1 class="meeting-title">${escHtml(TL().TODOS_LABEL)}</h1>
             <p class="meeting-description" style="color:var(--text-muted)">
               Ihre ToDos — auch solche, die zusätzlich in Meetings verlinkt sind.
             </p>
@@ -2467,7 +2472,7 @@ function renderPersonalTodoCard(t, isDone, themeMap) {
           ${!isDone ? `<span class="drag-handle" title="Verschieben">⠿</span>` : ''}
           <span class="topic-status-icon ${grp}">${isDone ? '✓' : ''}</span>
           <h4 class="topic-title ${isDone ? 'done-text' : ''}">${escHtml(t.title)}${t.isPrivate ? ' <span class="private-badge" title="Privat">🔒</span>' : ''}</h4>
-          ${TL().onlyHereDone(t.linkInfo) ? `<span class="only-here-done-badge"><span aria-hidden="true">✓</span> Nur hier erledigt</span>` : ''}
+          ${onlyHereDoneBadgeHtml(t)}
           ${progressBadgeHtml(t.progress)}
         </div>
         <div class="topic-actions">
@@ -2483,7 +2488,7 @@ function renderPersonalTodoCard(t, isDone, themeMap) {
               ${!isDone ? `<button onclick="closeAllOverflow(); moveToTopTodo('${t.id}')">
                 <span class="icon">⬆</span><span>Ganz nach oben</span>
               </button><hr>` : ''}
-              <button onclick="closeAllOverflow(); openLinkModal('todo','${t.id}')">
+              <button onclick="closeAllOverflow(); openItemLinkModal('todo','${t.id}')">
                 <span class="icon">🔗</span><span>Verlinken …</span>
               </button>
               ${TL().canUnlink(t.linkInfo) ? `<button onclick="closeAllOverflow(); confirmUnlinkItem('todo','${t.id}')">
@@ -2567,7 +2572,7 @@ function renderTopicCard(mid, t, themeMap, readOnly) {
           ${readOnly ? '' : `<span class="drag-handle" title="Reihenfolge ändern">⠿</span>`}
           <span class="topic-status-icon ${grp}">${t.done ? '✓' : ''}</span>
           <h4 class="topic-title ${t.done ? 'done-text' : ''}">${escHtml(t.title)}${t.isPrivate ? ' <span class="private-badge" title="Privat">🔒</span>' : ''}</h4>
-          ${TL().onlyHereDone(t.linkInfo) ? `<span class="only-here-done-badge"><span aria-hidden="true">✓</span> Nur hier erledigt</span>` : ''}
+          ${onlyHereDoneBadgeHtml(t)}
           ${progressBadgeHtml(t.progress)}
         </div>
         ${readOnly ? '' : `
@@ -2586,7 +2591,7 @@ function renderTopicCard(mid, t, themeMap, readOnly) {
               ${!t.done ? `<button onclick="closeAllOverflow(); moveToTopTopic('${mid}','${t.id}')">
                 <span class="icon">⬆</span><span>Ganz nach oben</span>
               </button><hr>` : ''}
-              <button onclick="closeAllOverflow(); openLinkModal('topic','${t.id}')">
+              <button onclick="closeAllOverflow(); openItemLinkModal('topic','${t.id}')">
                 <span class="icon">🔗</span><span>Verlinken …</span>
               </button>
               ${TL().canUnlink(t.linkInfo) ? `<button onclick="closeAllOverflow(); confirmUnlinkItem('topic','${t.id}')">
@@ -2693,18 +2698,14 @@ async function acceptThemeSuggestion(e, refType, refId, themeId) {
 // ── Wake-up (Snooze aufheben) ────────────────────────────────
 async function wakeUpTopic(mid, tid) {
   try {
-    const linked = isLinkedItem(getTopic(mid, tid));
-    await api('PUT', `/meetings/${mid}/topics/${tid}`, { snoozedUntil: null });
-    if (linked) await refreshLinkedData(); else Object.assign(getTopic(mid, tid), { snoozedUntil: null });
+    await applyItemUpdate(getTopic(mid, tid), () => api('PUT', `/meetings/${mid}/topics/${tid}`, { snoozedUntil: null }), { snoozedUntil: null });
     render(); toast('Thema ist wieder aktiv');
   } catch(e) { toast(e.message, 'error'); }
 }
 
 async function wakeUpTodo(id) {
   try {
-    const linked = isLinkedItem(todos.find(t => t.id === id));
-    await api('PUT', `/todos/${id}`, { snoozedUntil: null });
-    if (linked) await refreshLinkedData(); else Object.assign(todos.find(t => t.id === id), { snoozedUntil: null });
+    await applyItemUpdate(todos.find(t => t.id === id), () => api('PUT', `/todos/${id}`, { snoozedUntil: null }), { snoozedUntil: null });
     render(); toast('Todo ist wieder aktiv');
   } catch(e) { toast(e.message, 'error'); }
 }
@@ -2828,7 +2829,7 @@ async function saveMoveModal() {
         toast(`Thema nach „${getMeeting(res.targetId)?.title}" verschoben`);
       } else {
         selectedId = '__todos__';
-        toast('Thema nach „Meine ToDos“ verschoben');
+        toast(`Thema nach „${TL().TODOS_LABEL}“ verschoben`);
       }
     } else {
       const res = await api('POST', `/todos/${moveSrcCtx.todoId}/move`, { targetMeetingId: targetVal });
@@ -2839,7 +2840,7 @@ async function saveMoveModal() {
     }
     render();
   } catch(e) {
-    errEl.textContent = (e.code === 'ALREADY_PLACED' || e.code === 'ARCHIVED_READONLY' || e.code === 'rate_limited') ? TL().errorText(e.code, { action: 'link' }) : e.message;
+    errEl.textContent = ['ALREADY_PLACED', 'ARCHIVED_READONLY', 'rate_limited'].includes(e.code) ? linkErrorInfo(e, 'link').text : e.message;
     errEl.style.display = '';
   }
   finally { setBusy('move-save-btn', false); }
@@ -3071,10 +3072,7 @@ async function saveTodoModal() {
   const wasNewTodo = !editTodoId;
   try {
     if (editTodoId) {
-      const wasLinkedTodo = isLinkedItem(todos.find(t => t.id === editTodoId));
-      await api('PUT', `/todos/${editTodoId}`, data);
-      if (wasLinkedTodo) await refreshLinkedData();
-      else Object.assign(todos.find(t => t.id === editTodoId), { ...data, isPrivate: data.isPrivate });
+      await applyItemUpdate(todos.find(t => t.id === editTodoId), () => api('PUT', `/todos/${editTodoId}`, data), { ...data });
       savedTodoId = editTodoId;
     } else {
       const t = await api('POST', '/todos', data);
@@ -3114,8 +3112,7 @@ async function reopenPersonalTodo(id) {
   if (scope === null) return;
   const linked = isLinkedItem(t);
   try {
-    await api('PUT', `/todos/${id}`, linked ? { done: false, scope } : { done: false });
-    if (linked) await refreshLinkedData(); else Object.assign(todos.find(x => x.id === id), { done: false });
+    await applyItemUpdate(t, () => api('PUT', `/todos/${id}`, linked ? { done: false, scope } : { done: false }), { done: false });
     render(); toast('Todo wieder geöffnet');
   } catch(e) { if (linked) await handleLinkActionError(e, 'reopen'); else toast(e.message, 'error'); }
 }
@@ -3144,7 +3141,7 @@ async function markMeetingTopicDone(mid, tid) {
   } catch(e) { toast(e.message, 'error'); }
 }
 
-const VIEW_LABELS = { '__themes__':'Wissen', '__contacts__':'Ansprechpartner', '__todos__':'Meine ToDos', '__eod__':'Tagesabschluss', '__stack_history__':'Stack-Historie', '__digest__':'Wochen-Digest', '__momentum__':'Fortschritt', '__graph__':'Graph', '__archive__':'Archiv', '__archive_detail__':'Archiv' };
+const VIEW_LABELS = { '__themes__':'Wissen', '__contacts__':'Ansprechpartner', '__todos__': window.ThreadLinks.TODOS_LABEL, '__eod__':'Tagesabschluss', '__stack_history__':'Stack-Historie', '__digest__':'Wochen-Digest', '__momentum__':'Fortschritt', '__graph__':'Graph', '__archive__':'Archiv', '__archive_detail__':'Archiv' };
 function updateTopbar(title) {
   const el = document.getElementById('topbar-title');
   if (el) el.textContent = title || '—';
@@ -3525,13 +3522,8 @@ async function saveTopicModal() {
   try {
     if (editTopicId) {
       const t = getTopic(editTopicMid, editTopicId);
-      await api('PUT', `/meetings/${editTopicMid}/topics/${editTopicId}`, data);
-      if (isLinkedItem(t)) {
-        // Gemeinsame Felder gelten an allen Stellen -> neu laden (Verlinkungskonzept)
-        await refreshLinkedData();
-      } else {
-        Object.assign(t, data);
-      }
+      // Gemeinsame Felder gelten an allen Stellen -> bei verknuepftem Item neu laden
+      await applyItemUpdate(t, () => api('PUT', `/meetings/${editTopicMid}/topics/${editTopicId}`, data), data);
       savedTopicId = editTopicId;
     } else {
       const t = await api('POST', `/meetings/${editTopicMid}/topics`, data);
@@ -3599,30 +3591,19 @@ async function saveCompleteModal() {
   const srcItem = completeTodoId ? todos.find(t => t.id === completeTodoId) : getTopic(completeMid, completeTid);
   const linked = isLinkedItem(srcItem);
   const scope = completeScope;
-  const hereLabel = linked ? TL().currentLabel(srcItem.linkInfo) : '';
-  const othersOpen = linked ? TL().alsoInEntries(srcItem.linkInfo).filter(e => !e.archived && !e.done).map(e => e.label) : [];
+  const linkToast = linked ? TL().doneToastText(scope, srcItem.linkInfo) : null;   // aus linkInfo VOR der Aktion
   if (linked) data.scope = scope;
   setBusy('cm-save-btn', true);
   try {
-    let res;
-    if (completeTodoId) {
-      res = await api('PUT', `/todos/${completeTodoId}`, data);
-      if (!linked) Object.assign(todos.find(t => t.id === completeTodoId), data);
-    } else {
-      res = await api('PUT', `/meetings/${completeMid}/topics/${completeTid}`, data);
-      if (!linked) Object.assign(getTopic(completeMid, completeTid), data);
-    }
-    if (linked) await refreshLinkedData();
+    const url = completeTodoId ? `/todos/${completeTodoId}` : `/meetings/${completeMid}/topics/${completeTid}`;
+    const res = await applyItemUpdate(srcItem, () => api('PUT', url, data), data);
     closeCompleteModal(); render();
+    // Momentum-Toast (Erledigt-Moment) hat Vorrang vor dem Link-Toast.
     if (window.TSMomentum && res?.momentum) {
       window.TSMomentum.showCompletionToast(res.momentum);
       loadMomentumBadge().then(render);
-    } else if (linked) {
-      if (scope === 'everywhere') toast('Überall erledigt.');
-      else if (othersOpen.length === 0) toast('Erledigt. Damit ist das Item an allen Stellen erledigt.');
-      else toast(`In „${hereLabel}“ erledigt. Weiterhin offen in: ${othersOpen.join(', ')}.`);
     } else {
-      toast('Als erledigt markiert');
+      toast(linkToast || 'Als erledigt markiert');
     }
   } catch(e) { if (linked) await handleLinkActionError(e, 'complete'); else toast(e.message, 'error'); }
   finally { setBusy('cm-save-btn', false); }
@@ -3634,8 +3615,7 @@ async function reopenTopic(mid, tid) {
   if (scope === null) return;
   const linked = isLinkedItem(t);
   try {
-    await api('PUT', `/meetings/${mid}/topics/${tid}`, linked ? { done: false, scope } : { done: false });
-    if (linked) await refreshLinkedData(); else Object.assign(getTopic(mid, tid), { done: false });
+    await applyItemUpdate(t, () => api('PUT', `/meetings/${mid}/topics/${tid}`, linked ? { done: false, scope } : { done: false }), { done: false });
     render(); toast('Thema wieder geöffnet');
   } catch(e) { if (linked) await handleLinkActionError(e, 'reopen'); else toast(e.message, 'error'); }
 }
@@ -3753,13 +3733,11 @@ function renderThemeDetailPanel() {
   const path = themeAncestorsPath(theme.id);
   const children = themeChildren(theme.id);
 
-  const linkedTopics = theme.links.filter(l => l.refType === 'topic').map(link => {
-    for (const m of meetings) {
-      const t = (m.topics || []).find(x => x.id === link.refId);
-      if (t) return { type: 'topic', item: t, link, meeting: m };
-    }
-    return null;
-  }).filter(Boolean);
+  // Der Server expandiert theme.links auf ALLE Ablagen verknuepfter Items -> je Item nur einmal.
+  const linkedTopics = TL().uniqueLinkedEntries(theme.links.filter(l => l.refType === 'topic').map(link => {
+    const f = findTopicAnywhere(link.refId);
+    return f ? { type: 'topic', item: f.topic, link, meeting: f.meeting } : null;
+  }).filter(Boolean));
   const todoThemeMap = buildThemeMap();
   // themeDetailTodos ist ein separat geladener Snapshot (GET /themes/:id/todos);
   // Aktionen wie Erledigen/Wiedereröffnen/Wecken/Verschieben aendern nur das
@@ -5029,26 +5007,11 @@ async function removeThemeLink(linkId) {
 }
 
 // ── Verlinkungskonzept (Arbeitspaket W2) ─────────────────────
-// Alle Entscheidungen (Abfrage-Regeln, Texte, Fehlercodes) kommen aus
+// Alle Entscheidungen (Abfrage-Regeln, ALLE Texte, Fehlercodes) kommen aus
 // public/links.js (window.ThreadLinks). Hier steht nur die Verdrahtung mit
 // dem DOM/der API. Rendering aus Server-Daten ausschliesslich per
 // textContent/DOM-API bzw. escHtml.
-
-// Fallback, falls links.js (noch) nicht geladen ist (z.B. in Tests ohne
-// externe Skripte): alles verhaelt sich wie "eigenstaendiges Item".
-const LINK_STUB = {
-  TEXTS: { cancelButton: 'Abbrechen', allPlacesTaken: 'Bereits an allen Stellen vorhanden.', todosLabel: 'Meine ToDos', currentPlaceSuffix: 'aktuelle Stelle', takenPlaceSuffix: 'bereits vorhanden' },
-  TODOS_LABEL: 'Meine ToDos',
-  isLinked: () => false, currentLabel: () => '',
-  needsDoneScopePrompt: () => false, needsReopenScopePrompt: () => false,
-  needsDeleteScopePrompt: () => false, canUnlink: () => false, onlyHereDone: () => false,
-  alsoInEntries: () => [], availableTargets: () => [], placementNames: () => '',
-  notificationKey: (o, refType) => `${refType}:${o && o.id != null ? o.id : ''}`,
-  linkDialogTitle: (t) => (t === 'topic' ? 'Thema verlinken' : 'ToDo verlinken'),
-  errorInfo: () => ({ text: 'Aktion war nicht möglich.', reload: false, reshowPrivate: false }),
-  errorText: () => 'Aktion war nicht möglich.',
-};
-function TL() { return window.ThreadLinks || LINK_STUB; }
+function TL() { return window.ThreadLinks; }
 function isLinkedItem(item) { return !!(item && TL().isLinked(item.linkInfo)); }
 
 // Aktualisiert die Listen, die linkInfo tragen (Meetings + Meine ToDos).
@@ -5058,16 +5021,25 @@ async function refreshAfterLinkAction() {
   await Promise.all([refreshLinkedData(), Promise.resolve().then(() => loadThemes()).catch(() => {})]);
 }
 
+// Gemeinsames Muster fuer Aktionen, die ein Item aendern: Bei verknuepftem
+// Item wirken gemeinsame Felder/Scope an mehreren Stellen -> Listen neu laden,
+// sonst nur das lokale Objekt patchen. apiCall liefert die Server-Antwort.
+async function applyItemUpdate(item, apiCall, localPatch) {
+  const linked = isLinkedItem(item);
+  const res = await apiCall();
+  if (linked) await refreshLinkedData();
+  else if (item && localPatch) Object.assign(item, localPatch);
+  return res;
+}
+
 function findLinkItem(refType, refId) {
   if (refType === 'todo') {
     const t = todos.find(x => x.id === refId);
     return t ? { item: t, meetingId: null } : null;
   }
   if (refType === 'topic') {
-    for (const m of meetings) {
-      const t = (m.topics || []).find(x => x.id === refId);
-      if (t) return { item: t, meetingId: m.id };
-    }
+    const f = findTopicAnywhere(refId);
+    if (f) return { item: f.topic, meetingId: f.meeting.id };
   }
   return null;
 }
@@ -5095,6 +5067,12 @@ function announceLink(msg) {
   el.textContent = msg;
 }
 
+// Badge "Nur hier erledigt" (Icon + Text, nicht nur Farbe) fuer Karten-Kopfzeilen.
+function onlyHereDoneBadgeHtml(item) {
+  if (!item || !TL().onlyHereDone(item.linkInfo)) return '';
+  return `<span class="only-here-done-badge"><span aria-hidden="true">✓</span> ${escHtml(TL().TEXTS.onlyHereDoneBadge)}</span>`;
+}
+
 // ── "Auch in"-Zeile (S2) ─────────────────────────────────────
 const linkedPlacesRegistry = {};     // key `${refType}:${id}` -> { linkInfo, readOnly }
 const linkedPlacesExpanded = new Set();
@@ -5119,7 +5097,9 @@ function renderLinkedPlacesInto(host) {
   const reg = key && linkedPlacesRegistry[key];
   host.textContent = '';
   if (!reg) return;
-  const entries = TL().alsoInEntries(reg.linkInfo);
+  const L = TL();
+  // readOnly (Archiv-Ansicht): Chips nicht interaktiv, Label ohne ". Öffnen"
+  const entries = L.alsoInEntries(reg.linkInfo, { readOnly: reg.readOnly });
   if (entries.length === 0) return;
   const doc = host.ownerDocument;
 
@@ -5129,7 +5109,7 @@ function renderLinkedPlacesInto(host) {
   icon.setAttribute('aria-hidden', 'true');
   icon.textContent = '🔗 ';
   label.appendChild(icon);
-  label.appendChild(doc.createTextNode('Auch in:'));
+  label.appendChild(doc.createTextNode(L.TEXTS.alsoInLabel));
   host.appendChild(label);
 
   const expanded = linkedPlacesExpanded.has(key);
@@ -5159,9 +5139,9 @@ function renderLinkedPlacesInto(host) {
       btn.appendChild(chk);
     }
     btn.appendChild(doc.createTextNode(entry.label + (entry.statusText ? ' · ' + entry.statusText : '')));
-    if (entry.archived) btn.title = 'Archiviertes Meeting';
+    if (entry.archived) btn.title = L.TEXTS.archivedChipTitle;
     if (entry.nav && entry.nav.clickable) {
-      btn.addEventListener('click', () => navigateToLinkedPlace(entry.nav));
+      btn.addEventListener('click', () => navigateToLinkedPlace(entry.nav, entry.label));
     } else {
       btn.setAttribute('aria-disabled', 'true');
     }
@@ -5169,11 +5149,13 @@ function renderLinkedPlacesInto(host) {
   });
 
   if (entries.length > LINKED_PLACES_VISIBLE) {
+    const hidden = entries.length - LINKED_PLACES_VISIBLE;
     const more = doc.createElement('button');
     more.type = 'button';
     more.className = 'topic-group-chip linked-places-more';
     more.setAttribute('aria-expanded', expanded ? 'true' : 'false');
-    more.textContent = expanded ? 'weniger' : `+${entries.length - LINKED_PLACES_VISIBLE} weitere`;
+    if (!expanded) more.setAttribute('aria-label', L.moreChipsAria(hidden));
+    more.textContent = expanded ? L.TEXTS.lessChips : L.moreChips(hidden);
     more.addEventListener('click', () => {
       if (linkedPlacesExpanded.has(key)) linkedPlacesExpanded.delete(key); else linkedPlacesExpanded.add(key);
       renderLinkedPlacesInto(host);
@@ -5185,7 +5167,7 @@ function renderLinkedPlacesInto(host) {
     const note = doc.createElement('p');
     note.className = 'archive-linked-note';
     note.style.flexBasis = '100%';
-    note.textContent = `Stand von heute (verknüpft mit ${entries.map(e => e.label).join(', ')}). Hier nicht bearbeitbar.`;
+    note.textContent = L.readOnlyNote(reg.linkInfo);
     host.appendChild(note);
   }
 }
@@ -5195,31 +5177,27 @@ function hydrateLinkedPlaces(root) {
 }
 
 // Chip-Navigation: Ansicht wechseln, Karte 2 s hervorheben, aria-live melden.
-function navigateToLinkedPlace(nav) {
+// label = Chip-Label (auch fuer Archiv, kein Zusatz).
+function navigateToLinkedPlace(nav, label) {
   if (!nav || !nav.clickable) return;
-  const word = nav.refType === 'todo' ? 'ToDo' : 'Thema';
+  const announce = () => announceLink(TL().navigationAnnouncement(nav.refType, label));
   if (nav.kind === 'meeting' && nav.archived) {
-    if (nav.openArchive && nav.meetingId) {
-      selectArchiveDetail(nav.meetingId);
-      announceLink('Archivansicht geöffnet');
-    }
+    if (nav.openArchive && nav.meetingId) { selectArchiveDetail(nav.meetingId); announce(); }
     return;
   }
-  let where;
-  if (nav.kind === 'todos') {
-    selectView('__todos__');
-    where = TL().TODOS_LABEL;
-  } else {
-    selectMeeting(nav.meetingId);
-    where = (getMeeting(nav.meetingId) || {}).title || 'Meeting';
-  }
-  announceLink(`${word} geöffnet in ${where}`);
+  if (nav.kind === 'todos') selectView('__todos__');
+  else selectMeeting(nav.meetingId);
+  announce();
   highlightLinkedCard(nav.refId);
 }
 
+function findCardElement(refId) {
+  return Array.from(document.querySelectorAll('.topic-card'))
+    .find(el => el.dataset.tid === refId || el.dataset.todoid === refId) || null;
+}
+
 function highlightLinkedCard(refId) {
-  const card = Array.from(document.querySelectorAll('.topic-card'))
-    .find(el => el.dataset.tid === refId || el.dataset.todoid === refId);
+  const card = findCardElement(refId);
   if (!card) return;
   card.classList.add('link-highlight');
   try {
@@ -5229,14 +5207,24 @@ function highlightLinkedCard(refId) {
   setTimeout(() => card.classList.remove('link-highlight'), 2000);
 }
 
+// Fokus auf den ⋯-Button der (neu gerenderten) Quellkarte.
+function focusOverflowButton(refId) {
+  const card = findCardElement(refId);
+  const btn = card && card.querySelector('.topic-overflow > summary');
+  try { if (btn && typeof btn.focus === 'function') btn.focus(); } catch { /* best effort */ }
+}
+
 // ── Verlinken-Dialog (#share-modal in-place erweitert, S1) ───
+// Hinweis: NICHT zu verwechseln mit #rt-link-modal (Hyperlink im Rich-Text-
+// Editor, closeLinkModal). Alle Funktionen dieses Dialogs heissen ...ItemLinkModal.
 let linkCtx = null;   // { refType, refId, item, linkInfo, token, forcePrivate, returnFocus }
 
-function newLinkClientToken() {
+// Client-Token fuer serverseitige Idempotenz (^[A-Za-z0-9_-]{1,64}$).
+function makeClientToken(prefix) {
   try {
     if (window.crypto && typeof window.crypto.randomUUID === 'function') return window.crypto.randomUUID();
   } catch { /* Fallback unten */ }
-  return 'l' + Date.now().toString(36) + Math.random().toString(36).slice(2, 12);
+  return String(prefix || 'c') + Date.now().toString(36) + Math.random().toString(36).slice(2, 12);
 }
 
 // linkInfo der Quelle; bei altem Server ohne linkInfo: synthetische
@@ -5266,43 +5254,52 @@ function selectedLinkMode() {
   return el && (el.value === 'copy' || el.value === 'linked') ? el.value : null;
 }
 
+// Statische Dialogtexte (Legenden, Modus-Texte, Buttons) aus links.js TEXTS.
+function applyLinkTexts() {
+  const T = TL().TEXTS;
+  document.querySelectorAll('#share-modal [data-links-text], #complete-modal [data-links-text]').forEach(el => {
+    const v = T[el.getAttribute('data-links-text')];
+    if (typeof v === 'string') el.textContent = v;
+  });
+  const submit = document.getElementById('share-save-btn');
+  if (submit) submit.textContent = '🔗 ' + T.linkSubmit;
+}
+
+// Rendert NUR die Liste aus ThreadLinks.targetOptions (Reihenfolge/Vorrang dort).
 function renderLinkTargets() {
   const list = document.getElementById('link-target-list');
   const doc = document;
   list.textContent = '';
-  const li = linkCtx.linkInfo;
-  const allowed = new Set(TL().availableTargets(li, meetings).map(linkTargetValue));
-  const current = (li.placements || []).find(p => p.isCurrent) || null;
-  const rows = [{ value: '__todos__', label: TL().TODOS_LABEL, color: null, isTodos: true }]
-    .concat(meetings.filter(m => !m.archived).map(m => ({ value: m.id, label: m.title || 'Meeting', color: safeCssColor(m.color), isTodos: false })));
-  rows.forEach((r, i) => {
-    const enabled = allowed.has(r.value);
+  const L = TL();
+  const options = L.targetOptions(linkCtx.linkInfo, meetings);
+  options.forEach((r, i) => {
+    const enabled = r.availability === 'available';
     const lab = doc.createElement('label');
     lab.className = 'link-option' + (enabled ? '' : ' disabled');
     const input = doc.createElement('input');
-    input.type = 'radio'; input.name = 'link-target'; input.value = r.value;
+    input.type = 'radio'; input.name = 'link-target'; input.value = linkTargetValue(r);
     input.disabled = !enabled;
     input.addEventListener('change', onLinkFormChange);
     lab.appendChild(input);
     const text = doc.createElement('span');
     text.className = 'link-option-text';
     const name = doc.createElement('span');
-    if (r.color) {
+    const color = safeCssColor(r.color);
+    if (color) {
       const dot = doc.createElement('span');
-      dot.className = 'chip-dot'; dot.setAttribute('aria-hidden', 'true'); dot.style.backgroundColor = r.color;
+      dot.className = 'chip-dot'; dot.setAttribute('aria-hidden', 'true'); dot.style.backgroundColor = color;
       name.appendChild(dot);
-    } else if (r.isTodos) {
+    } else if (r.type === 'todos') {
       const ic = doc.createElement('span'); ic.setAttribute('aria-hidden', 'true'); ic.textContent = '📋 ';
       name.appendChild(ic);
     }
     name.appendChild(doc.createTextNode(r.label));
     text.appendChild(name);
     if (!enabled) {
-      const isCurrent = current && (r.isTodos ? current.location === 'todos' : current.meetingId === r.value);
       const hint = doc.createElement('span');
       hint.className = 'link-option-desc';
       hint.id = 'link-target-hint-' + i;
-      hint.textContent = isCurrent ? TL().TEXTS.currentPlaceSuffix : TL().TEXTS.takenPlaceSuffix;
+      hint.textContent = r.availability === 'current' ? L.TEXTS.currentPlaceSuffix : L.TEXTS.takenPlaceSuffix;
       text.appendChild(hint);
       input.setAttribute('aria-describedby', hint.id);
       lab.setAttribute('aria-disabled', 'true');
@@ -5310,10 +5307,10 @@ function renderLinkTargets() {
     lab.appendChild(text);
     list.appendChild(lab);
   });
-  const none = allowed.size === 0;
+  const none = !options.some(r => r.availability === 'available');
   const empty = document.getElementById('link-empty');
   empty.style.display = none ? '' : 'none';
-  empty.textContent = none ? TL().TEXTS.allPlacesTaken : '';
+  empty.textContent = none ? L.TEXTS.allPlacesTaken : '';
   document.getElementById('link-target-fieldset').style.display = none ? 'none' : '';
   document.getElementById('link-mode-fieldset').style.display = none ? 'none' : '';
 }
@@ -5326,26 +5323,25 @@ function onLinkFormChange() {
   const needPrivate = !!(target && target.type === 'meeting' && (linkCtx.item.isPrivate === true || linkCtx.forcePrivate));
   box.style.display = needPrivate ? '' : 'none';
   if (needPrivate) {
-    const word = linkCtx.refType === 'topic' ? 'Thema' : 'ToDo';
-    document.getElementById('link-private-text').textContent =
-      `Dieses ${word} ist privat. Im Meeting „${target.label}“ ist es dann ebenfalls sichtbar (z. B. im Export). Möchten Sie es trotzdem dort anzeigen?`;
+    document.getElementById('link-private-text').textContent = TL().privateNotice(linkCtx.refType, target.label);
   }
   const confirmed = document.getElementById('link-private-confirm').checked;
   document.getElementById('share-save-btn').disabled = !(target && mode && (!needPrivate || confirmed));
 }
 
-function openLinkModal(refType, refId) {
+function openItemLinkModal(refType, refId) {
   if (refType !== 'topic' && refType !== 'todo') return;
   const found = findLinkItem(refType, refId);
   if (!found) return;
   const { item, meetingId } = found;
   linkCtx = {
-    refType, refId, item, token: newLinkClientToken(), forcePrivate: false,
+    refType, refId, item, token: makeClientToken('l'), forcePrivate: false,
     linkInfo: effectiveLinkInfo(refType, item, meetingId),
     returnFocus: document.activeElement,
   };
+  applyLinkTexts();
   document.getElementById('share-modal-title').textContent = TL().linkDialogTitle(refType);
-  document.getElementById('share-modal-info').textContent = `„${item.title}“ an einer weiteren Stelle anzeigen.`;
+  document.getElementById('share-modal-info').textContent = TL().sheetInfo(item.title);
   document.querySelectorAll('#share-modal input[name="link-mode"]').forEach(r => { r.checked = false; });
   document.getElementById('link-private-confirm').checked = false;
   document.getElementById('link-private-box').style.display = 'none';
@@ -5361,10 +5357,11 @@ function openLinkModal(refType, refId) {
   }, 30);
 }
 
-function closeShareModal() {
+function closeItemLinkModal(opts) {
   document.getElementById('share-modal').style.display = 'none';
   const back = linkCtx && linkCtx.returnFocus;
   linkCtx = null;
+  if (opts && opts.skipFocus) return;
   try { if (back && back.isConnected && typeof back.focus === 'function') back.focus(); } catch { /* best effort */ }
 }
 
@@ -5381,7 +5378,7 @@ document.addEventListener('keydown', e => {
   else if (!modal.contains(document.activeElement)) { e.preventDefault(); first.focus(); }
 });
 
-async function saveShareModal() {
+async function saveItemLinkModal() {
   if (!linkCtx) return;
   const ctx = linkCtx;
   const errEl = document.getElementById('share-error');
@@ -5400,13 +5397,11 @@ async function saveShareModal() {
   setBusy('share-save-btn', true);
   try {
     await api('POST', `/items/${ctx.refType}/${ctx.refId}/placements`, body);
-    closeShareModal();
+    closeItemLinkModal({ skipFocus: true });
     try { await refreshAfterLinkAction(); } catch { /* Anzeige wird beim naechsten Laden aktualisiert */ }
     render();
-    const word = ctx.refType === 'topic' ? 'Thema' : 'ToDo';
-    toast(mode === 'linked'
-      ? `${word} verlinkt: erscheint jetzt auch in „${target.label}“`
-      : `Kopie in „${target.label}“ angelegt`);
+    focusOverflowButton(ctx.refId);   // Quellkarte wurde neu gerendert
+    toast(mode === 'linked' ? TL().toastLinked(ctx.refType, target.label) : TL().toastCopied(target.label));
   } catch (e) {
     const info = linkErrorInfo(e, 'link', { targetName: target.label });
     errEl.textContent = info.text;
@@ -5451,15 +5446,9 @@ function applyCompleteScopeLine(item, scope) {
   const hint = document.getElementById('c-scope-hint');
   if (!line || !hint) return;
   if (!isLinkedItem(item)) { line.style.display = 'none'; hint.style.display = 'none'; return; }
-  const L = TL();
-  if (scope === 'everywhere') {
-    const activeCount = 1 + L.alsoInEntries(item.linkInfo).filter(e => !e.archived).length;
-    line.textContent = `Gilt für: überall (${activeCount} Stellen)`;
-    hint.style.display = '';
-  } else {
-    line.textContent = `Gilt für: nur „${L.currentLabel(item.linkInfo)}“`;
-    hint.style.display = 'none';
-  }
+  line.textContent = TL().scopeContextLine(scope, item.linkInfo);
+  hint.textContent = TL().TEXTS.scopeEverywhereHint;
+  hint.style.display = scope === 'everywhere' ? '' : 'none';
   line.style.display = '';
 }
 
@@ -5473,19 +5462,15 @@ async function runLinkedDelete(refType, item, urlBase) {
   ], { focus: 'cancel' });
   if (choice !== 'here' && choice !== 'everywhere') return;
   if (choice === 'everywhere') {
-    const ok = await genericConfirm(L.deleteChoiceTitle(item.title), L.deleteEverywhereConfirmMessage(item.title, li),
+    const ok = await genericConfirm(L.deleteFinalTitle(item.title), L.deleteEverywhereConfirmMessage(item.title, li),
       L.TEXTS.scopeButtonDeleteEverywhereFinal, L.TEXTS.cancelButton, { danger: true, focus: 'cancel' });
     if (!ok) return;
   }
-  const hereLabel = L.currentLabel(li);
-  const others = L.alsoInEntries(li).map(e => e.label);
   try {
     await api('DELETE', `${urlBase}?scope=${choice}`);
     await refreshAfterLinkAction();
     render();
-    toast(choice === 'everywhere'
-      ? `„${item.title}“ überall gelöscht.`
-      : `Aus „${hereLabel}“ entfernt. Weiterhin vorhanden in: ${others.join(', ')}.`);
+    toast(L.deleteToastText(choice, item.title, li));
   } catch (e) { await handleLinkActionError(e, 'delete'); }
 }
 
@@ -5502,20 +5487,28 @@ async function confirmUnlinkItem(refType, refId) {
     await api('POST', `/items/${refType}/${refId}/unlink`, {});
     await refreshAfterLinkAction();
     render();
-    toast(`Verknüpfung gelöst. „${item.title}“ ist hier jetzt eine eigene Kopie.`);
+    toast(L.toastUnlinked(item.title));
   } catch (e) { await handleLinkActionError(e, 'unlink'); }
 }
 
 // ── Migrations-Einmalhinweis (S8) ────────────────────────────
-const LINKS_MIGRATION_NOTICE_KEY = 'ts.links.migrationNoticeSeen';
-
+// Regel (links.js): anzeigen gdw. supportsLinking && eingeloggt && nicht
+// geschlossen && mind. ein verknuepftes Item. Schluessel je Benutzer.
+// supportsLinking = der Server liefert linkInfo (neue API).
 function maybeShowLinksMigrationNotice() {
+  const L = TL();
   const ls = getNavLocalStorage();
-  if (!ls) return;
-  try { if (ls.getItem(LINKS_MIGRATION_NOTICE_KEY) === '1') return; } catch { return; }
-  // Nur zeigen, wenn es ueberhaupt verknuepfte Items gibt (Migration hat etwas bewirkt).
-  const anyLinked = todos.some(isLinkedItem) || meetings.some(m => (m.topics || []).some(isLinkedItem));
-  if (!anyLinked) return;
+  const key = L.migrationNoticeKey(currentUser && currentUser.username);
+  const items = todos.concat(meetings.flatMap(m => m.topics || []));
+  let dismissed = true;
+  if (ls && key) { try { dismissed = ls.getItem(key) === '1'; } catch { dismissed = true; } }
+  const show = L.shouldShowMigrationNotice({
+    supportsLinking: items.some(i => i && i.linkInfo && typeof i.linkInfo === 'object'),
+    loggedIn: !!currentUser,
+    dismissed,
+    hasLinkedItem: items.some(isLinkedItem),
+  });
+  if (!show) return;
   if (document.getElementById('links-migration-banner')) return;
   const main = document.getElementById('main-content');
   if (!main || !main.parentNode) return;
@@ -5524,17 +5517,16 @@ function maybeShowLinksMigrationNotice() {
   banner.className = 'links-migration-banner';
   banner.setAttribute('role', 'status');
   const text = document.createElement('span');
-  text.textContent = (window.ThreadLinks ? ThreadLinks.TEXTS.migrationNotice : '') + ' ';
+  text.textContent = L.TEXTS.migrationNotice + ' ';
   const help = document.createElement('a');
-  help.href = '#'; help.textContent = 'Mehr in der Hilfe';
+  help.href = '#'; help.textContent = L.TEXTS.migrationNoticeHelpLink;
   help.addEventListener('click', ev => { ev.preventDefault(); openHelp(); });
   text.appendChild(help);
   const close = document.createElement('button');
   close.type = 'button'; close.className = 'btn btn-secondary btn-sm';
-  close.textContent = (window.ThreadLinks ? ThreadLinks.TEXTS.migrationNoticeDismiss : 'Hinweis schließen');
-  close.setAttribute('aria-label', close.textContent);
+  close.textContent = L.TEXTS.migrationNoticeDismiss;
   close.addEventListener('click', () => {
-    try { ls.setItem(LINKS_MIGRATION_NOTICE_KEY, '1'); } catch { /* ignorieren */ }
+    try { ls.setItem(key, '1'); } catch { /* ignorieren */ }
     banner.remove();
   });
   banner.appendChild(text); banner.appendChild(close);
@@ -5731,6 +5723,7 @@ async function executeConfirmAlt() { const cb = confirmCallbackAlt; closeConfirm
 function genericChoice(title, message, choices, opts) {
   const list = Array.isArray(choices) ? choices.slice(0, 2) : [];
   const focusTarget = (opts && opts.focus === 'first') ? 'first' : 'cancel';
+  const cancelLabel = (opts && opts.cancelLabel) || 'Abbrechen';
   const kindClass = k => (k === 'danger' ? 'btn btn-danger' : (k === 'secondary' ? 'btn btn-secondary' : 'btn btn-primary'));
   return new Promise(resolve => {
     document.getElementById('confirm-title').textContent = title;
@@ -5741,7 +5734,7 @@ function genericChoice(title, message, choices, opts) {
     const altBtn = actions.children[2];
     const origCancelText = cancelBtn.textContent, origFirstText = firstBtn.textContent;
     const origFirstClass = firstBtn.className, origAltClass = altBtn.className;
-    cancelBtn.textContent = (window.ThreadLinks && ThreadLinks.TEXTS.cancelButton) || 'Abbrechen';
+    cancelBtn.textContent = cancelLabel;
     firstBtn.textContent = list[0] ? list[0].label : '';
     firstBtn.className = kindClass(list[0] && list[0].kind);
     firstBtn.style.display = list[0] ? '' : 'none';
@@ -5775,31 +5768,11 @@ function genericChoice(title, message, choices, opts) {
 // "Endgültig löschen"-Sonderfall (Fokus auf Abbrechen, danger-Styling).
 function genericConfirm(title, message, confirmLabel, cancelLabel, opts) {
   const danger = !!(opts && opts.danger);
-  const focusTarget = (opts && opts.focus === 'cancel') ? 'cancel' : 'confirm';
-  return new Promise(resolve => {
-    document.getElementById('confirm-title').textContent = title;
-    document.getElementById('confirm-message').textContent = message;
-    const actions = document.querySelector('#confirm-dialog .confirm-actions');
-    const cancelBtn = actions.children[0];
-    const confirmBtn = actions.children[1];
-    const origCancelText = cancelBtn.textContent, origConfirmText = confirmBtn.textContent;
-    const origConfirmClass = confirmBtn.className;
-    cancelBtn.textContent = cancelLabel || 'Abbrechen';
-    confirmBtn.textContent = confirmLabel || 'Bestätigen';
-    confirmBtn.className = danger ? 'btn btn-danger' : 'btn btn-primary';
-    // Läuft jetzt zentral in closeConfirm() (Fund 3), damit Labels/Klasse
-    // auch bei einem Schließen von außen (z. B. Escape) zuverlässig
-    // zurückgesetzt werden statt dauerhaft "hängen zu bleiben".
-    confirmCleanup = () => {
-      cancelBtn.textContent = origCancelText;
-      confirmBtn.textContent = origConfirmText;
-      confirmBtn.className = origConfirmClass;
-    };
-    confirmCallback = async () => { resolve(true); };
-    cancelBtn.onclick = () => { closeConfirm(); resolve(false); cancelBtn.onclick = () => closeConfirm(); };
-    document.getElementById('confirm-dialog').style.display = 'flex';
-    (focusTarget === 'cancel' ? cancelBtn : confirmBtn).focus();
-  });
+  // Default (wie bisher): Fokus auf dem Bestaetigen-Button.
+  const focus = (opts && opts.focus === 'cancel') ? 'cancel' : 'first';
+  return genericChoice(title, message,
+    [{ label: confirmLabel || 'Bestätigen', value: true, kind: danger ? 'danger' : 'primary' }],
+    { focus, cancelLabel }).then(v => v === true);
 }
 
 // ── Mobile sidebar ───────────────────────────────────────────
@@ -5849,7 +5822,7 @@ function overlayClick(e, id) {
   if (id === 'theme-link-modal') { closeThemeLinkModal(); return; }
   if (id === 'contact-modal') { closeContactModal(); return; }
   if (id === 'backup-modal') { closeBackupPanel(); return; }
-  if (id === 'share-modal') { closeShareModal(); return; }
+  if (id === 'share-modal') { closeItemLinkModal(); return; }
   modal.style.display = 'none';
 }
 
@@ -6735,12 +6708,6 @@ let progressNextStepDialogCtx = null;  // { refType, refId, resolve }
 
 function isValidProgressRefType(t) { return t === 'todo' || t === 'topic'; }
 
-function makeProgressClientToken() {
-  // Muss ^[A-Za-z0-9_-]{1,64}$ erfüllen (siehe lib/progress/routes.js) — dient
-  // ausschließlich der serverseitigen Idempotenz bei Netzwerk-Retries.
-  if (window.crypto && typeof crypto.randomUUID === 'function') return crypto.randomUUID();
-  return 'c' + Date.now().toString(36) + Math.random().toString(36).slice(2, 12);
-}
 
 // ── Nächster Schritt bearbeiten (dauerhaft am Vorhaben, Story 5) ──
 // Eigenständiger Dialog, dauerhaft im Verlaufs-Panel sichtbar/editierbar,
@@ -6824,7 +6791,7 @@ async function onProgressChangedHost(refType, refId) {
 // Text bleibt dafür im Funktions-Closure erhalten.
 function submitProgressEntryBackground(refType, refId, bodyHtml, source) {
   if (!bodyHtml) return;
-  const clientToken = makeProgressClientToken();
+  const clientToken = makeClientToken('c');
   function attempt() {
     TSHost.api('POST', `/api/progress/${encodeURIComponent(refType)}/${encodeURIComponent(refId)}/entries`, {
       body: bodyHtml, source, clientToken,
@@ -7590,7 +7557,7 @@ document.addEventListener('keydown', e => {
     // die gemountete TSContacts-Detailansicht destroy()en.
     ['meeting-modal','complete-modal','pw-modal','admin-modal','edit-user-modal','theme-edit-modal','theme-delete-modal','theme-move-modal','knowledge-modal','move-modal','ai-settings-modal','ai-brief-modal','ai-capture-modal','stack-push-modal','stack-pop-modal','pop-drift-modal','stack-note-modal','frame-detail-modal','quick-push-modal','knowledge-quick-modal','export-modal']
       .forEach(id => { const el = document.getElementById(id); if (el) el.style.display = 'none'; });
-    if (document.getElementById('share-modal').style.display !== 'none') closeShareModal();
+    if (document.getElementById('share-modal').style.display !== 'none') closeItemLinkModal();
     if (document.getElementById('todo-modal').style.display !== 'none') closeTodoModal();
     if (document.getElementById('topic-modal').style.display !== 'none') requestCloseTopicModal();
     if (document.getElementById('theme-link-modal').style.display !== 'none') closeThemeLinkModal();
@@ -7645,12 +7612,7 @@ initRtToolbar('kq-content-tb', 'kq-content', { imageButton: true });
 (async () => {
   try {
     currentUser = await api('GET', '/me');
-    await Promise.all([loadMeetings(), loadTodos(), loadThemes(), loadContacts(), loadKnowledgePages(), loadAiSettings(), loadStack()]);
-    await loadDrift();
-    showApp(); render();
-    maybeShowLinksMigrationNotice();
-    loadMomentumBadge().then(render);
-    startSnoozeWakeupsPolling();
+    await bootstrapAfterLogin();
   } catch { showLogin(); }
 })();
 

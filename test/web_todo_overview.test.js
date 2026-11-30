@@ -30,7 +30,7 @@ const APP_JS_PATH     = path.resolve(__dirname, '..', 'public', 'app.js');
 // widerspraeche. Daher wird der externe Tag vor dem Parsen durch ein
 // inline <script> mit dem Dateiinhalt ersetzt - Ausfuehrung/Verhalten
 // bleibt damit identisch zum vormaligen Inline-Skript.
-const INDEX_HTML = fs.readFileSync(INDEX_HTML_PATH, 'utf8')
+const INDEX_HTML = require('./web_html_helper').withLinks(fs.readFileSync(INDEX_HTML_PATH, 'utf8'))
   .replace('<script defer src="/assets/app.js"></script>',
     () => `<script>${fs.readFileSync(APP_JS_PATH, 'utf8')}</script>`);
 

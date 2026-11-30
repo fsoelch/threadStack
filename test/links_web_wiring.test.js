@@ -58,14 +58,8 @@ async function loadApp() {
   const { window } = dom;
   window.fetch = makeFetch(agent);
   if (!window.matchMedia) window.matchMedia = () => ({ matches: false, addListener() {}, removeListener() {} });
-  // Der automatische Bootstrap laeuft beim Parsen, bevor fetch gemockt ist -> hier manuell wiederholen.
-  await window.eval(`(async () => {
-    currentUser = await api('GET', '/me');
-    await Promise.all([loadMeetings(), loadTodos(), loadThemes(), loadContacts(), loadKnowledgePages(), loadAiSettings(), loadStack()]);
-    await loadDrift();
-    showApp(); render();
-    maybeShowLinksMigrationNotice();
-  })()`);
+  // Der automatische Bootstrap laeuft beim Parsen, bevor fetch gemockt ist -> hier wiederholen.
+  await window.eval(`(async () => { currentUser = await api('GET', '/me'); await bootstrapAfterLogin(); })()`);
   return { window, document: window.document, errors };
 }
 
@@ -97,6 +91,11 @@ test('Statische Checks: Skripteinbindung, entfernte Altbegriffe, addin ohne isTo
   assert.ok(!/\bt\.isTodo\b|\.groupId\b|buildGroupMap|renderMeetingTopicTodo|toggleTopicTodo/.test(APP_SRC));
   assert.ok(!/Persönliche Todos/.test(APP_SRC));
   assert.ok(/Items verlinken/.test(INDEX_RAW));
+  // H2: keine Wortlaute im #share-modal-Markup (kommen aus links.js TEXTS)
+  const modal = INDEX_RAW.slice(INDEX_RAW.indexOf('id="share-modal"'), INDEX_RAW.indexOf('<!-- ── Move Modal'));
+  assert.ok(!/Als Kopie anlegen|Verknüpft anzeigen|Wohin\?|trotzdem dort anzeigen/.test(modal));
+  assert.ok(!/ShareModal|LinkModal\('/.test(INDEX_RAW.replace(/rt-link-modal|closeLinkModal|openLinkModal\(this\)/g, '')));
+  assert.ok(!/LINK_STUB|makeProgressClientToken|newLinkClientToken/.test(APP_SRC));
   // kein innerHTML mit Link-Daten im neuen Block
   const block = APP_SRC.slice(APP_SRC.indexOf('function renderLinkedPlacesInto'), APP_SRC.indexOf('function hydrateLinkedPlaces'));
   assert.ok(!/innerHTML/.test(block));
@@ -118,7 +117,7 @@ test('"Auch in"-Zeile: Chips als <button>, Status als Text, Navigation + Highlig
   assert.ok(document.querySelector('.only-here-done-badge') === null, 'aktuelle Karte ist offen');
   chip.click();
   assert.equal(window.eval('selectedId'), b.id);
-  assert.match(document.getElementById('link-live').textContent, /Thema geöffnet in /);
+  assert.equal(document.getElementById('link-live').textContent, `Thema geöffnet in „${b.title}“`);
   const card = document.querySelector(`.topic-card[data-tid="${linked.placement.refId}"]`);
   assert.ok(card.classList.contains('link-highlight'));
   assert.ok(card.querySelector('.only-here-done-badge'), 'Nur-hier-erledigt-Badge in B');
@@ -176,7 +175,7 @@ test('Verlinken-Dialog: Zielliste mit deaktivierten Zeilen + Text, Button erst n
   await linkTopic(t.id, { type: 'meeting', meetingId: c.id });
   const { window, document } = await loadApp();
   window.selectMeeting(a.id);
-  window.openLinkModal('topic', t.id);
+  window.openItemLinkModal('topic', t.id);
   assert.equal(document.getElementById('share-modal-title').textContent, 'Thema verlinken');
   assert.equal(document.getElementById('share-modal').style.display, 'flex');
   const rows = Array.from(document.querySelectorAll('#link-target-list label'));
@@ -192,7 +191,7 @@ test('Verlinken-Dialog: Zielliste mit deaktivierten Zeilen + Text, Button erst n
   assert.equal(save.disabled, true, 'ohne Art bleibt der Button deaktiviert');
   document.querySelector('#share-modal input[name="link-mode"][value="copy"]').click();
   assert.equal(save.disabled, false);
-  await window.saveShareModal();
+  await window.saveItemLinkModal();
   assert.equal(document.getElementById('share-modal').style.display, 'none');
   const inB = await topicsOf(b.id);
   assert.equal(inB.length, 1);
@@ -204,21 +203,21 @@ test('Verlinken: ToDo -> Meeting und Topic -> Meine ToDos (verknuepft)', async (
   const a = await meeting('A'); const b = await meeting('B');
   const t = await topic(a.id, 'Nach ToDos');
   const { window, document } = await loadApp();
-  window.openLinkModal('topic', t.id);
+  window.openItemLinkModal('topic', t.id);
   document.querySelector('#link-target-list input[value="__todos__"]').click();
   document.querySelector('#share-modal input[name="link-mode"][value="linked"]').click();
-  await window.saveShareModal();
+  await window.saveItemLinkModal();
   const todos = (await agent.get('/api/todos')).body;
   const td = todos.find((x) => x.title === 'Nach ToDos');
   assert.ok(td && td.linkInfo.linked);
   // jetzt Quelle ToDo -> Meeting B
-  window.openLinkModal('todo', td.id);
+  window.openItemLinkModal('todo', td.id);
   assert.equal(document.getElementById('share-modal-title').textContent, 'ToDo verlinken');
   const todosRow = document.querySelector('#link-target-list input[value="__todos__"]');
   assert.equal(todosRow.disabled, true);
   document.querySelector(`#link-target-list input[value="${b.id}"]`).click();
   document.querySelector('#share-modal input[name="link-mode"][value="linked"]').click();
-  await window.saveShareModal();
+  await window.saveItemLinkModal();
   assert.equal((await topicsOf(b.id)).length, 1);
 });
 
@@ -230,7 +229,7 @@ test('Verlinken: Alle Orte belegt -> Leerzustand, Button deaktiviert', async () 
   const { window, document } = await loadApp();
   // alle anderen aktiven Meetings aus frueheren Tests belegen ist unpraktisch: Zielmenge direkt pruefen
   window.eval(`meetings = meetings.filter(m => m.id === ${JSON.stringify(a.id)} || m.id === ${JSON.stringify(b.id)})`);
-  window.openLinkModal('topic', t.id);
+  window.openItemLinkModal('topic', t.id);
   assert.equal(document.getElementById('link-empty').textContent, 'Bereits an allen Stellen vorhanden.');
   assert.equal(document.getElementById('share-save-btn').disabled, true);
   assert.equal(document.getElementById('link-target-fieldset').style.display, 'none');
@@ -240,7 +239,7 @@ test('Verlinken: privates Item -> Pflicht-Checkbox vor Meeting-Ziel; Server-Fehl
   const a = await meeting('A'); const b = await meeting('B');
   const t = await topic(a.id, 'Geheim', { isPrivate: true });
   const { window, document } = await loadApp();
-  window.openLinkModal('topic', t.id);
+  window.openItemLinkModal('topic', t.id);
   document.querySelector(`#link-target-list input[value="${b.id}"]`).click();
   document.querySelector('#share-modal input[name="link-mode"][value="linked"]').click();
   assert.equal(document.getElementById('link-private-box').style.display, '');
@@ -249,7 +248,7 @@ test('Verlinken: privates Item -> Pflicht-Checkbox vor Meeting-Ziel; Server-Fehl
   assert.equal(document.getElementById('share-save-btn').disabled, false);
   // Ziel inzwischen archiviert -> TARGET_NOT_FOUND-Text mit Namen, Dialog bleibt offen
   await agent.post(`/api/archive/meeting/${b.id}`).send({});
-  await window.saveShareModal();
+  await window.saveItemLinkModal();
   const err = document.getElementById('share-error');
   assert.equal(err.textContent, `Das Ziel „${b.title}“ ist nicht mehr verfügbar. Bitte wählen Sie ein anderes Meeting.`);
   assert.equal(document.getElementById('share-modal').style.display, 'flex');
@@ -495,7 +494,7 @@ test('Migrations-Einmalhinweis: erscheint einmal, schliessbar, localStorage-Flag
   assert.equal(banner.querySelector('button').textContent, 'Hinweis schließen');
   banner.querySelector('button').click();
   assert.equal(document.getElementById('links-migration-banner'), null);
-  assert.equal(window.localStorage.getItem('ts.links.migrationNoticeSeen'), '1');
+  assert.equal(window.localStorage.getItem('linkMigrationNoticeDismissed.admin'), '1');
   window.maybeShowLinksMigrationNotice();
   assert.equal(document.getElementById('links-migration-banner'), null);
 });
@@ -507,4 +506,98 @@ test('Suche zeigt "Stellen:" fuer verknuepfte Treffer', async () => {
   const { window } = await loadApp();
   const item = window.eval(`getTopic(${JSON.stringify(a.id)}, ${JSON.stringify(t.id)})`);
   assert.equal(window.ThreadLinks.placementNames(item.linkInfo), `${a.title}, ${b.title}`);
+});
+
+test('M1: Archiv-/readOnly-Ansicht: Chips nicht interaktiv (aria-disabled, Label ohne ". Öffnen", kein Wechsel)', async () => {
+  const a = await meeting('A'); const arch = await meeting('Arch');
+  const t = await topic(arch.id, 'ImArchiv');
+  await linkTopic(t.id, { type: 'meeting', meetingId: a.id });
+  assert.ok((await agent.post(`/api/archive/meeting/${arch.id}`).send({})).status < 300);
+  const { window, document } = await loadApp();
+  const data = (await agent.get(`/api/archive/meetings/${arch.id}`)).body;
+  window.selectView('__todos__');
+  document.getElementById('main-content').innerHTML = window.renderMeetingDetailHtml(data, { readOnly: true });
+  window.hydrateLinkedPlaces();
+  const chip = document.querySelector('.linked-places button.topic-group-chip');
+  assert.ok(chip, 'Chip fehlt');
+  assert.equal(chip.getAttribute('aria-disabled'), 'true');
+  assert.equal(chip.getAttribute('aria-label'), `Auch in ${a.title}`);
+  chip.click();
+  assert.equal(window.eval('selectedId'), '__todos__');
+  assert.match(document.querySelector('.archive-linked-note').textContent, /^Stand von heute \(verknüpft mit .+\)\. Hier nicht bearbeitbar\.$/);
+});
+
+test('M2: Migrationshinweis nicht, wenn fuer diesen Benutzer bereits geschlossen', async () => {
+  const a = await meeting('A'); const b = await meeting('B');
+  const t = await topic(a.id, 'Dismissed');
+  await linkTopic(t.id, { type: 'meeting', meetingId: b.id });
+  const { window, document } = await loadApp();
+  document.getElementById('links-migration-banner')?.remove();
+  window.localStorage.setItem('linkMigrationNoticeDismissed.admin', '1');
+  window.maybeShowLinksMigrationNotice();
+  assert.equal(document.getElementById('links-migration-banner'), null);
+  window.localStorage.removeItem('linkMigrationNoticeDismissed.admin');
+  window.maybeShowLinksMigrationNotice();
+  assert.ok(document.getElementById('links-migration-banner'));
+});
+
+test('M6: Rich-Text-Link-Dialog (openLinkModal(triggerEl)) bleibt unveraendert, Item-Dialog heisst ...ItemLinkModal', async () => {
+  const { window } = await loadApp();
+  assert.equal(window.openLinkModal.length, 1);
+  assert.equal(typeof window.openItemLinkModal, 'function');
+  assert.equal(typeof window.closeItemLinkModal, 'function');
+  assert.equal(typeof window.saveItemLinkModal, 'function');
+  assert.equal(window.openShareModal, undefined);
+});
+
+test('M7: Fokus nach erfolgreichem Verlinken auf dem ⋯-Button der neu gerenderten Quellkarte', async () => {
+  const a = await meeting('A'); const b = await meeting('B');
+  const t = await topic(a.id, 'Fokus');
+  const { window, document } = await loadApp();
+  window.selectMeeting(a.id);
+  window.openItemLinkModal('topic', t.id);
+  document.querySelector(`#link-target-list input[value="${b.id}"]`).click();
+  document.querySelector('#share-modal input[name="link-mode"][value="linked"]').click();
+  await window.saveItemLinkModal();
+  const card = document.querySelector(`.topic-card[data-tid="${t.id}"]`);
+  const summary = card.querySelector('.topic-overflow > summary');
+  assert.ok(summary, '⋯-Button fehlt');
+  assert.equal(document.activeElement, summary);
+  assert.equal(document.querySelector('.toast').textContent, `Thema verlinkt: erscheint jetzt auch in „${b.title}“.`);
+});
+
+test('M5: genericConfirm ist Huelle ueber genericChoice (true/false, danger, Fokus, Default-Labels)', async () => {
+  const { window, document } = await loadApp();
+  let p = window.genericConfirm('T', 'M', 'OK', 'Nein');
+  assert.equal(document.activeElement.textContent, 'OK');
+  assert.equal(confirmBtns(document).length, 2);
+  clickBtn(document, 'OK');
+  assert.equal(await p, true);
+  p = window.genericConfirm('T', 'M', 'Löschen', 'Abbrechen', { danger: true, focus: 'cancel' });
+  assert.equal(document.activeElement.textContent, 'Abbrechen');
+  assert.equal(confirmBtns(document)[1].className, 'btn btn-danger');
+  clickBtn(document, 'Abbrechen');
+  assert.equal(await p, false);
+  p = window.genericConfirm('T', 'M');
+  assert.equal(confirmBtns(document)[1].textContent, 'Bestätigen');
+  document.dispatchEvent(new window.KeyboardEvent('keydown', { key: 'Escape' }));
+  assert.equal(await p, false);
+});
+
+test('Themen-Detail: verknuepftes Item (mehrere theme.links) wird nur einmal angezeigt und gezaehlt', async () => {
+  const a = await meeting('A'); const b = await meeting('B');
+  const t = await topic(a.id, 'Thema im Topic');
+  const l = await linkTopic(t.id, { type: 'meeting', meetingId: b.id });
+  const th = (await agent.post('/api/themes').send({ title: 'Topic ' + (++seq) })).body;
+  await agent.post(`/api/themes/${th.id}/links`).send({ refType: 'topic', refId: t.id });
+  const { window } = await loadApp();
+  await window.eval('loadThemes()');
+  window.eval(`selectedThemeId = ${JSON.stringify(th.id)}`);
+  // Simulierte Server-Expansion auf alle Ablagen des verknuepften Items
+  window.eval(`themes.find(x => x.id === ${JSON.stringify(th.id)}).links = [{refType:'topic', refId:${JSON.stringify(t.id)}}, {refType:'topic', refId:${JSON.stringify(l.placement.refId)}}]`);
+  const html = window.renderThemeDetailPanel();
+  assert.ok(html.includes('Verknüpfte Meeting-Themen (1)'), 'Anzahl 1');
+  window.eval(`themes.find(x => x.id === ${JSON.stringify(th.id)}).links = [{refType:'topic', refId:${JSON.stringify(t.id)}}]`);
+  const single = window.renderThemeDetailPanel();
+  assert.equal((html.match(/Thema im Topic/g) || []).length, (single.match(/Thema im Topic/g) || []).length, 'gleiche Darstellung wie bei einer Ablage');
 });

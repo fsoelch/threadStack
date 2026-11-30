@@ -136,15 +136,18 @@
     return parts.join(' · ');
   }
 
-  function alsoInEntries(linkInfo) {
+  // opts.readOnly (Archiv-/readOnly-Ansicht): Chips NICHT interaktiv
+  // (clickable=false, Screenreader-Label ohne ". Öffnen").
+  function alsoInEntries(linkInfo, opts) {
     var n = normalize(linkInfo);
     if (!n.linked) return [];
+    var readOnly = !!(opts && opts.readOnly);
     return n.others.map(function (p) {
       var isTodos = p.location === 'todos';
-      var label = isTodos ? TODOS_LABEL : (p.meetingTitle || 'Meeting');
+      var label = placementLabel(p);
       var statusText = statusTextOf(p);
-      var openArchive = p.archived && !!p.meetingId;
-      var clickable = isTodos ? !!p.refId : !!p.meetingId;
+      var openArchive = !readOnly && p.archived && !!p.meetingId;
+      var clickable = !readOnly && (isTodos ? !!p.refId : !!p.meetingId);
       return {
         label: label,
         statusText: statusText,
@@ -179,32 +182,65 @@
 
   // ---- Zielauswahl ----------------------------------------------------------
 
-  // meetings: aktive Meetings aus GET /meetings ({id,title,color,archived?}).
-  // Rueckgabe: [{type:'meeting', meetingId, label, color} | {type:'todos', meetingId:null, label, color:null}]
-  function availableTargets(linkInfo, meetings) {
+  // Alle Zielzeilen in Anzeige-Reihenfolge (1:1 wie Swift LinkLogic.targetOptions):
+  // "Meine ToDos" zuerst, dann NICHT archivierte Meetings in uebergebener Reihenfolge.
+  // Belegte/aktuelle Orte sind gekennzeichnet (nicht ausgeblendet); aktuelle Stelle
+  // hat Vorrang vor "bereits vorhanden" (current > alreadyPlaced > available).
+  // -> [{type:'todos'|'meeting', meetingId, label, color, availability:'available'|'current'|'alreadyPlaced'}]
+  function targetOptions(linkInfo, meetings) {
     var n = normalize(linkInfo);
-    var usedMeetings = {};
-    var todosUsed = false;
+    var meetingState = {};
+    var todosState = 'available';
     n.placements.forEach(function (p) {
-      if (p.location === 'todos') todosUsed = true;
-      else if (p.meetingId) usedMeetings[p.meetingId] = true;
+      var state = p === n.current ? 'current' : 'alreadyPlaced';
+      if (p.location === 'todos') {
+        if (todosState !== 'current') todosState = state;
+      } else if (p.meetingId) {
+        if (meetingState[p.meetingId] !== 'current') meetingState[p.meetingId] = state;
+      }
     });
-    var out = [];
+    var rows = [{ type: 'todos', meetingId: null, label: TODOS_LABEL, color: null, availability: todosState }];
     var list = Array.isArray(meetings) ? meetings : [];
     for (var i = 0; i < list.length; i++) {
       var m = list[i];
       if (!isObj(m) || typeof m.id !== 'string' || !m.id) continue;
       if (m.archived === true || m.archived === 1) continue;
-      if (Object.prototype.hasOwnProperty.call(usedMeetings, m.id)) continue;
-      out.push({
+      rows.push({
         type: 'meeting',
         meetingId: m.id,
-        label: typeof m.title === 'string' && m.title ? m.title : 'Meeting',
-        color: typeof m.color === 'string' ? m.color : null
+        label: meetingLabel(m.title),
+        color: typeof m.color === 'string' ? m.color : null,
+        availability: Object.prototype.hasOwnProperty.call(meetingState, m.id) ? meetingState[m.id] : 'available'
       });
     }
-    if (!todosUsed) out.push({ type: 'todos', meetingId: null, label: TODOS_LABEL, color: null });
-    return out;
+    return rows;
+  }
+
+  // Nur die waehlbaren Ziele, Reihenfolge wie Swift: Meetings, dann "Meine ToDos".
+  function availableTargets(linkInfo, meetings) {
+    var sel = targetOptions(linkInfo, meetings).filter(function (r) { return r.availability === 'available'; });
+    return sel.filter(function (r) { return r.type !== 'todos'; })
+      .concat(sel.filter(function (r) { return r.type === 'todos'; }));
+  }
+
+  // Themen-Detail: verknuepfte Items nur EINMAL (gruppiert ueber linkInfo.id,
+  // Repraesentant = erste nicht archivierte Ablage, sonst die erste).
+  // entries: [{item:{linkInfo}, ...}] -> gefilterte Liste in Ursprungsreihenfolge.
+  function uniqueLinkedEntries(entries) {
+    var list = Array.isArray(entries) ? entries : [];
+    var chosen = {};
+    list.forEach(function (e, idx) {
+      var n = normalize(isObj(e) && isObj(e.item) ? e.item.linkInfo : null);
+      if (!n.linked || !n.id) return;
+      var cur = chosen[n.id];
+      var active = !n.current.archived;
+      if (!cur || (!cur.active && active)) chosen[n.id] = { idx: idx, active: active };
+    });
+    return list.filter(function (e, idx) {
+      var n = normalize(isObj(e) && isObj(e.item) ? e.item.linkInfo : null);
+      if (!n.linked || !n.id) return true;
+      return chosen[n.id].idx === idx;
+    });
   }
 
   // ---- Benachrichtigungs-Dedupe ---------------------------------------------
@@ -283,9 +319,18 @@
 
   // ---- Dialog-/Button-Texte (WORT FUER WORT identisch zu iOS LinkLogic.swift) --
 
+  function meetingLabel(title) {
+    return typeof title === 'string' && title ? title : 'Meeting';
+  }
+
   function placementLabel(p) {
     if (p.location === 'todos') return TODOS_LABEL;
-    return p.meetingTitle ? p.meetingTitle : 'Meeting';
+    return meetingLabel(p.meetingTitle);
+  }
+
+  // refType 'topic' | 'todo' -> "Thema" | "ToDo"
+  function typeWord(refType) {
+    return refType === 'topic' ? 'Thema' : 'ToDo';
   }
 
   // "Meeting A, Meeting B, Meine ToDos" (alle gueltigen Ablagen, Server-Reihenfolge)
@@ -317,8 +362,13 @@
     return '\u201e' + title + '\u201c l\u00f6schen?';
   }
 
+  // 2. Loeschstufe: KEIN eigener Titel (= deleteChoiceTitle).
+  function deleteFinalTitle(title) {
+    return deleteChoiceTitle(title);
+  }
+
   function deleteChoiceMessage(refType, linkInfo) {
-    var word = refType === 'topic' ? 'Thema' : 'ToDo';
+    var word = typeWord(refType);
     var facts = deleteDialogFacts(linkInfo);
     return 'Dieses ' + word + ' ist an ' + facts.count + ' Stellen vorhanden: ' + placementNames(linkInfo) +
       '. Sie k\u00f6nnen es nur hier entfernen oder \u00fcberall l\u00f6schen.';
@@ -367,12 +417,99 @@
     scopeButtonDeleteEverywhereFinal: 'Endg\u00fcltig \u00fcberall l\u00f6schen',
     scopeButtonUnlink: 'Verkn\u00fcpfung l\u00f6sen',
     cancelButton: 'Abbrechen',
-    todosLabel: 'Meine ToDos',
     currentPlaceSuffix: 'aktuelle Stelle',
     takenPlaceSuffix: 'bereits vorhanden',
     migrationNotice: 'Geteilte Themen und als ToDo markierte Themen sind jetzt \u201everkn\u00fcpfte Items\u201c. Sie erkennen sie an der Zeile \u201eAuch in: ...\u201c. Ihre Daten sind unver\u00e4ndert.',
-    migrationNoticeDismiss: 'Hinweis schlie\u00dfen'
+    migrationNoticeDismiss: 'Hinweis schlie\u00dfen',
+    migrationNoticeHelpLink: 'Mehr in der Hilfe',
+    legendTarget: 'Wohin?',
+    legendMode: 'Wie soll es dort erscheinen?',
+    modeCopyTitle: 'Als Kopie anlegen',
+    modeCopyDescription: 'Eine eigenst\u00e4ndige Kopie. Sp\u00e4tere \u00c4nderungen wirken nicht auf das Original (und umgekehrt).',
+    copyDetails: '\u00dcbernommen werden Titel, Beschreibung, Topic-Zuweisungen, Ansprechpartner und F\u00e4lligkeit. Zwischenst\u00e4nde, Anh\u00e4nge, Ergebnis und Schlafen-bis werden nicht kopiert.',
+    modeLinkedTitle: 'Verkn\u00fcpft anzeigen',
+    modeLinkedDescription: 'Ein einziges Item an mehreren Stellen. \u00c4nderungen sind \u00fcberall sichtbar. Erledigen und L\u00f6schen k\u00f6nnen Sie sp\u00e4ter pro Stelle oder \u00fcberall.',
+    privateConfirmCheckbox: 'Ja, trotzdem dort anzeigen',
+    linkSubmit: 'Verlinken',
+    linkSubmitHint: 'Bitte Ziel und Art w\u00e4hlen.',
+    closeLabel: 'Schlie\u00dfen',
+    scopeEverywhereHint: 'Dieses Ergebnis wird an allen Stellen eingetragen.',
+    alsoInLabel: 'Auch in:',
+    lessChips: 'weniger',
+    onlyHereDoneBadge: 'Nur hier erledigt',
+    archivedChipTitle: 'Archiviertes Meeting',
+    toastDoneEverywhere: '\u00dcberall erledigt.',
+    toastDoneHereLast: 'Erledigt. Damit ist das Item an allen Stellen erledigt.'
   };
+
+  // ---- Texte mit Parametern (ERWEITERUNG texte_verlinkung.md, wortgleich zu iOS) ----
+
+  function sheetInfo(title) {
+    return '\u201e' + title + '\u201c an einer weiteren Stelle anzeigen.';
+  }
+
+  function privateNotice(refType, meetingName) {
+    return 'Dieses ' + typeWord(refType) + ' ist privat. Im Meeting \u201e' + meetingName +
+      '\u201c ist es dann ebenfalls sichtbar (z. B. im Export). M\u00f6chten Sie es trotzdem dort anzeigen?';
+  }
+
+  // N = 1 + Anzahl anderer NICHT archivierter Stellen (archivierte zaehlen nie).
+  function scopeContextLine(scope, linkInfo) {
+    if (scope === 'everywhere') {
+      var active = 1 + normalize(linkInfo).others.filter(function (p) { return !p.archived; }).length;
+      return 'Gilt f\u00fcr: \u00fcberall (' + active + ' Stellen)';
+    }
+    return 'Gilt f\u00fcr: nur \u201e' + currentLabel(linkInfo) + '\u201c';
+  }
+
+  function moreChips(n) { return '+' + n + ' weitere'; }
+  function moreChipsAria(n) { return n + ' weitere Stellen anzeigen'; }
+
+  function readOnlyNote(linkInfo) {
+    var names = normalize(linkInfo).others.map(placementLabel).join(', ');
+    return 'Stand von heute (verkn\u00fcpft mit ' + names + '). Hier nicht bearbeitbar.';
+  }
+
+  // Label = Chip-Label (gilt auch fuer Archiv, kein Zusatz)
+  function navigationAnnouncement(refType, label) {
+    return typeWord(refType) + ' ge\u00f6ffnet in \u201e' + label + '\u201c';
+  }
+
+  function toastLinked(refType, target) {
+    return typeWord(refType) + ' verlinkt: erscheint jetzt auch in \u201e' + target + '\u201c.';
+  }
+  function toastCopied(target) { return 'Kopie in \u201e' + target + '\u201c angelegt.'; }
+  function toastDeleteEverywhere(title) { return '\u201e' + title + '\u201c wurde an allen Stellen gel\u00f6scht.'; }
+  function toastUnlinked(title) {
+    return 'Verkn\u00fcpfung gel\u00f6st. \u201e' + title + '\u201c ist hier jetzt eine eigene Kopie.';
+  }
+
+  // Erledigen-Toast aus dem linkInfo VOR der Aktion.
+  function doneToastText(scope, linkInfo) {
+    if (scope === 'everywhere') return TEXTS.toastDoneEverywhere;
+    var open = normalize(linkInfo).others.filter(function (p) { return !p.archived && !p.done; }).map(placementLabel);
+    if (open.length === 0) return TEXTS.toastDoneHereLast;
+    return 'In \u201e' + currentLabel(linkInfo) + '\u201c erledigt. Weiterhin offen in: ' + open.join(', ') + '.';
+  }
+
+  // Loeschen-Toast aus dem linkInfo VOR der Aktion.
+  function deleteToastText(scope, title, linkInfo) {
+    if (scope === 'everywhere') return toastDeleteEverywhere(title);
+    var names = normalize(linkInfo).others.map(placementLabel).join(', ');
+    return 'Aus \u201e' + currentLabel(linkInfo) + '\u201c entfernt. Weiterhin vorhanden in: ' + names + '.';
+  }
+
+  // ---- Migrations-Einmalhinweis (S8): Regel ----
+  function migrationNoticeKey(username) {
+    if (typeof username !== 'string' || !username) return null;
+    return 'linkMigrationNoticeDismissed.' + username;
+  }
+  // anzeigen gdw. supportsLinking && eingeloggt && nicht geschlossen && mind. ein verknuepftes Item
+  function shouldShowMigrationNotice(state) {
+    var st = isObj(state) ? state : {};
+    return st.supportsLinking === true && st.loggedIn === true &&
+      st.dismissed !== true && st.hasLinkedItem === true;
+  }
 
   function isLinked(linkInfo) { return normalize(linkInfo).linked; }
   function currentLabel(linkInfo) {
@@ -383,6 +520,26 @@
   var api = {
     isLinked: isLinked,
     currentLabel: currentLabel,
+    targetOptions: targetOptions,
+    uniqueLinkedEntries: uniqueLinkedEntries,
+    meetingLabel: meetingLabel,
+    typeWord: typeWord,
+    deleteFinalTitle: deleteFinalTitle,
+    sheetInfo: sheetInfo,
+    privateNotice: privateNotice,
+    scopeContextLine: scopeContextLine,
+    moreChips: moreChips,
+    moreChipsAria: moreChipsAria,
+    readOnlyNote: readOnlyNote,
+    navigationAnnouncement: navigationAnnouncement,
+    toastLinked: toastLinked,
+    toastCopied: toastCopied,
+    toastDeleteEverywhere: toastDeleteEverywhere,
+    toastUnlinked: toastUnlinked,
+    doneToastText: doneToastText,
+    deleteToastText: deleteToastText,
+    migrationNoticeKey: migrationNoticeKey,
+    shouldShowMigrationNotice: shouldShowMigrationNotice,
     TEXTS: TEXTS,
     availableTargets: availableTargets,
     needsDoneScopePrompt: needsDoneScopePrompt,
