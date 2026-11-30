@@ -1,4 +1,25 @@
+import Foundation
 import UserNotifications
+
+/// Verlinkungskonzept (I2, Story 13): Kandidat fuer eine Snooze-/Faelligkeits-Benachrichtigung einer Ablage.
+struct NotificationCandidate: Equatable {
+    /// Bezeichner der Systembenachrichtigung ("todo-<id>" / "topic-<meetingId>-<id>").
+    let notificationId: String
+    /// Dedupe-Schluessel (`LinkLogic.notificationKey`).
+    let key: String
+    let title: String
+    let isPrivate: Bool
+    let fireAt: Date
+    /// Ueberschrift der Systembenachrichtigung (Wecker vs. Faelligkeits-Erinnerung).
+    var notificationTitle: String = "ThreadStack — aufgewacht"
+}
+
+/// Ergebnis der Dedupe-Planung: je Item genau EINE Benachrichtigung.
+struct NotificationPlan: Equatable {
+    var schedule: [NotificationCandidate] = []
+    /// Bezeichner der uebrigen Ablagen desselben Items (Duplikate), die zu stornieren sind.
+    var cancel: [String] = []
+}
 
 /// Plant/verwaltet lokale Systembenachrichtigungen für Todo-Fälligkeits-
 /// Erinnerungen und zeitbasierte Themen-Snoozes. Rein geräteseitig — kein Server-Push, funktioniert aber
@@ -43,6 +64,30 @@ final class NotificationScheduler {
         let trigger = UNCalendarNotificationTrigger(dateMatching: comps, repeats: false)
         center.add(UNNotificationRequest(identifier: id, content: content, trigger: trigger)) { error in
             if let error { print("[NotificationScheduler] Einplanen fehlgeschlagen (\(id)): \(error.localizedDescription)") }
+        }
+    }
+
+    /// Reine Dedupe-Logik: je Dedupe-Schluessel gewinnt der ERSTE Kandidat (Eingabereihenfolge =
+    /// Prioritaet), alle weiteren Ablagen desselben Items werden zum Stornieren gemeldet.
+    nonisolated static func plan(_ candidates: [NotificationCandidate]) -> NotificationPlan {
+        var plan = NotificationPlan()
+        var seen = Set<String>()
+        for c in candidates {
+            if seen.insert(c.key).inserted {
+                plan.schedule.append(c)
+            } else if !plan.schedule.contains(where: { $0.notificationId == c.notificationId }) {
+                plan.cancel.append(c.notificationId)
+            }
+        }
+        return plan
+    }
+
+    /// Wendet einen Plan an (idempotent, siehe `reschedule`/`cancel`).
+    func apply(_ plan: NotificationPlan) {
+        for id in plan.cancel { cancel(id: id) }
+        for c in plan.schedule {
+            reschedule(id: c.notificationId, title: c.title, fireAt: c.fireAt, isPrivate: c.isPrivate,
+                       notificationTitle: c.notificationTitle)
         }
     }
 
