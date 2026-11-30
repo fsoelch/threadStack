@@ -23,12 +23,20 @@ enum TopicSaveTarget: Equatable {
 /// Aufwach-Uhrzeit) — siehe `TodoFormDetailsSummary` (analoges Muster für
 /// `TodoFormView`), hier auf die für Themen relevanten Felder reduziert.
 enum TopicFormDetailsSummary {
-    static func summaryText(hasSnooze: Bool, snoozeDateText: String) -> String? {
-        hasSnooze ? "Schlafen bis \(snoozeDateText)" : nil
+    /// Verlinkungskonzept (K8): Faelligkeit/Privat gibt es auch an Themen - gleiche Kurzfassung
+    /// wie `TodoFormDetailsSummary` (die neuen Parameter haben Defaults, Altaufrufe bleiben gueltig).
+    static func summaryText(hasSnooze: Bool, snoozeDateText: String,
+                            hasDueDate: Bool = false, dueDateText: String = "",
+                            isPrivate: Bool = false) -> String? {
+        var parts: [String] = []
+        if hasDueDate { parts.append("Fällig am \(dueDateText)") }
+        if hasSnooze { parts.append("Schlafen bis \(snoozeDateText)") }
+        if isPrivate { parts.append("Privat") }
+        return parts.isEmpty ? nil : parts.joined(separator: ", ")
     }
 
-    static func isExpandedByDefault(hasSnooze: Bool) -> Bool {
-        hasSnooze
+    static func isExpandedByDefault(hasSnooze: Bool, hasDueDate: Bool = false, isPrivate: Bool = false) -> Bool {
+        hasSnooze || hasDueDate || isPrivate
     }
 
     static func shortGermanDate(_ date: Date) -> String {
@@ -58,6 +66,10 @@ struct TopicFormView: View {
     @StateObject private var createDescriptionController = KnowledgeEditorController()
     @State private var createDescriptionContentLoaded = false
     @State private var isTodo = false
+    // Verlinkungskonzept (K8): Faelligkeit/Privat auch an Themen (nur mit `supportsLinking`).
+    @State private var hasDueDate = false
+    @State private var dueDate = Date()
+    @State private var isPrivate = false
     @State private var hasSnooze = false
     @State private var snoozeDate = Date()
     @State private var snoozeHasTime = false
@@ -97,7 +109,10 @@ struct TopicFormView: View {
 
     private var detailsSummaryText: String? {
         TopicFormDetailsSummary.summaryText(
-            hasSnooze: hasSnooze, snoozeDateText: TopicFormDetailsSummary.shortGermanDate(snoozeDate)
+            hasSnooze: hasSnooze, snoozeDateText: TopicFormDetailsSummary.shortGermanDate(snoozeDate),
+            hasDueDate: supportsLinking && hasDueDate,
+            dueDateText: TopicFormDetailsSummary.shortGermanDate(dueDate),
+            isPrivate: supportsLinking && isPrivate
         )
     }
 
@@ -107,6 +122,8 @@ struct TopicFormView: View {
     }
 
     // MARK: Offline-Modus — siehe `TodoFormView` (identisches Verhalten)
+
+    private var supportsLinking: Bool { state.supportsLinking }
 
     private var isLocalEntry: Bool { topic.map { OfflineGating.isLocal($0.id) } ?? false }
     private var editBlockedReason: String? {
@@ -152,8 +169,12 @@ struct TopicFormView: View {
                         progressSection
                     }
                 }
-                Section {
-                    Toggle("Als Todo markieren", isOn: $isTodo)
+                if !supportsLinking {
+                    // Alter Server: Verhalten wie bisher. Mit Verlinkungskonzept entfaellt der
+                    // Toggle (A-ARCH-9; stattdessen "Verlinken" im Menue, Faelligkeit unter "Weitere Details").
+                    Section {
+                        Toggle("Als Todo markieren", isOn: $isTodo)
+                    }
                 }
                 // Positionierung vereinheitlicht mit `TodoFormView`: immer
                 // direkt vor "Weitere Details" (Code-Review Fund 2).
@@ -265,6 +286,19 @@ struct TopicFormView: View {
 
     @ViewBuilder
     private var detailsGroupContent: some View {
+        if supportsLinking {
+            // Faelligkeit/Privat wie im ToDo-Formular (`TodoFormView`, gleiche Texte/Bedienung);
+            // brauchen eine Verbindung (eigener Request) -> offline/lokal gesperrt.
+            Toggle("📅 Fälligkeitsdatum", isOn: $hasDueDate).disabled(relationsDisabled)
+            if hasDueDate {
+                DatePicker("Fällig am", selection: $dueDate, displayedComponents: .date)
+                    .disabled(relationsDisabled)
+            }
+            Toggle(isOn: $isPrivate) { Label("Privat", systemImage: "lock") }.disabled(relationsDisabled)
+            Text("Nur für dich — lässt sich in der Todos-Liste schnell ausblenden.")
+                .scaledFont(.caption).foregroundStyle(.secondary)
+            if let relationsHint { OfflineUnavailableHint(relationsHint) }
+        }
         Toggle("😴 Schlafen bis", isOn: $hasSnooze)
         if hasSnooze {
             DatePicker("Wacht auf am", selection: $snoozeDate, displayedComponents: .date)
@@ -301,6 +335,28 @@ struct TopicFormView: View {
         await progressComposer.commit(store: progressStore, refType: "topic", refId: refId, hasSnooze: hasSnooze)
     }
 
+    /// Faelligkeit/Privat an einem Thema speichern. `AppState.updateTopic`/`createTopicReturning`
+    /// kennen diese Felder (noch) nicht (I2-Vertrag) -> eigener PUT ueber die bestehende
+    /// `request`-Methode; nur bei Aenderung, nur fuer Server-IDs.
+    private func persistDueAndPrivate(topicId: String) async throws {
+        let due: String? = hasDueDate ? Self.formatDate(dueDate) : nil
+        let original = topic?.dueDate.map { String($0.prefix(10)) }
+        guard let body = LinkUILogic.topicDueBody(
+            dueDate: due, isPrivate: isPrivate,
+            originalDueDate: original, originalIsPrivate: topic?.isPrivate ?? false
+        ) else { return }
+        guard OfflineGating.shouldCommitRelations(savedId: topicId) else {
+            state.showToast(OfflineTexts.relationsSkippedToast)
+            return
+        }
+        let _: OKResponse = try await state.request("PUT", "/meetings/\(meetingId)/topics/\(topicId)", body: body)
+        if let mi = state.meetings.firstIndex(where: { $0.id == meetingId }),
+           let ti = state.meetings[mi].topics.firstIndex(where: { $0.id == topicId }) {
+            state.meetings[mi].topics[ti].dueDate = due
+            state.meetings[mi].topics[ti].isPrivate = isPrivate
+        }
+    }
+
     private func handleCancelTapped() {
         if progressComposer.isDirty {
             showDiscardConfirm = true
@@ -314,6 +370,10 @@ struct TopicFormView: View {
         title = t.title
         description = t.description
         isTodo = t.isTodo
+        isPrivate = t.isPrivate
+        if let s = t.dueDate, !s.isEmpty, let d = Self.parseDate(s) {
+            hasDueDate = true; dueDate = d
+        }
         if let s = t.snoozedUntil, !s.isEmpty {
             if s.count > 10, let d = parseFlexDate(s) {
                 hasSnooze = true; snoozeDate = d; snoozeHasTime = true
@@ -321,7 +381,9 @@ struct TopicFormView: View {
                 hasSnooze = true; snoozeDate = d
             }
         }
-        detailsExpanded = TopicFormDetailsSummary.isExpandedByDefault(hasSnooze: hasSnooze)
+        detailsExpanded = TopicFormDetailsSummary.isExpandedByDefault(
+            hasSnooze: hasSnooze, hasDueDate: supportsLinking && hasDueDate,
+            isPrivate: supportsLinking && isPrivate)
     }
 
     private static func parseDate(_ s: String) -> Date? {
@@ -409,6 +471,11 @@ struct TopicFormView: View {
                 // Zuordnung serverseitig unangetastet statt gelöscht zu
                 // werden.
                 var assignmentErrorText: String?
+                // Verlinkungskonzept (K8): Faelligkeit/Privat (nur geaenderte Werte).
+                if supportsLinking, let savedId {
+                    do { try await persistDueAndPrivate(topicId: savedId) }
+                    catch { assignmentErrorText = LinkUILogic.errorMessage(error, action: .complete) }
+                }
                 // Lokale (offline eingereihte) Themen: Zuordnung erst nach der Übertragung möglich.
                 if let savedId, !OfflineGating.shouldCommitRelations(savedId: savedId), !contactIds.isEmpty {
                     state.showToast(OfflineTexts.relationsSkippedToast)

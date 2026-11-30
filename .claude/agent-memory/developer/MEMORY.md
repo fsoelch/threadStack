@@ -127,3 +127,4 @@
   /tmp/<beliebig>` als Workaround, damit Build+xcresult in einen
   garantiert schreibbaren Pfad geschrieben werden.
 - [Offline P2 Basis](project_offline_p2_base.md) — nonisolated-Store, Allowlist ohne Regex, Test-Setup, flakey Suiten
+- [Verlinkung iOS-UI (I3)](project_link_ios_ui.md) — LinkUILogic, LinkItemSheet in-place, Navigation via GraphStore, Stub-Trick bis I2-Merge
