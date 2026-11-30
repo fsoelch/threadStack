@@ -2326,18 +2326,10 @@ final class AppState: ObservableObject {
         case .todo(let t):
             // Einreihen/Bearbeiten plant das Formular (unter der lokalen ID); hier lokal -> Server-ID umziehen.
             NotificationScheduler.shared.cancel(id: "todo-\(localId)")
-            if let c = Self.reminderCandidate(todo: t) {
-                NotificationScheduler.shared.schedule(c)
-            } else {
-                NotificationScheduler.shared.cancel(id: "todo-\(t.id)")
-            }
+            rescheduleReminder(todo: t)
         case .topic(let meetingId, let t):
             NotificationScheduler.shared.cancel(id: "topic-\(meetingId)-\(localId)")
-            if let c = Self.reminderCandidate(topic: t, meetingId: meetingId) {
-                NotificationScheduler.shared.schedule(c)
-            } else {
-                NotificationScheduler.shared.cancel(id: "topic-\(meetingId)-\(t.id)")
-            }
+            rescheduleReminder(topic: t, meetingId: meetingId)
         case .progressEntry(let e):
             if let store = progressStore, store.state(refType: e.refType, refId: e.refId) != .idle {
                 Task { await store.load(refType: e.refType, refId: e.refId) }
@@ -2387,6 +2379,10 @@ final class AppState: ObservableObject {
     /// Verlinkungskonzept (Story 13): je Item (Dedupe-Schluessel `LinkLogic.notificationKey`) nur EINE
     /// Erinnerung, auch wenn das Item an mehreren Orten liegt; Duplikate werden storniert.
     func resyncSnoozeNotifications() {
+        NotificationScheduler.shared.apply(NotificationScheduler.plan(allReminderCandidates()))
+    }
+
+    private func allReminderCandidates() -> [NotificationCandidate] {
         var candidates: [NotificationCandidate] = []
         for t in todos {
             if let c = Self.reminderCandidate(todo: t) { candidates.append(c) }
@@ -2396,7 +2392,32 @@ final class AppState: ObservableObject {
                 if let c = Self.reminderCandidate(topic: t, meetingId: m.id) { candidates.append(c) }
             }
         }
-        NotificationScheduler.shared.apply(NotificationScheduler.plan(candidates))
+        return candidates
+    }
+
+    /// EINZIGE Stelle zum (Neu-)Planen der Erinnerung EINES Eintrags (Formulare, Offline-Quittung):
+    /// Kandidat bauen und planen bzw. stornieren. Bei verknuepften Items laeuft die Planung ueber den
+    /// Dedupe (`NotificationScheduler.plan`, Schluessel `LinkLogic.notificationKey`), damit je Item nur
+    /// EINE Erinnerung bleibt - der uebergebene Eintrag hat dabei Vorrang vor dem Bestand.
+    func rescheduleReminder(todo t: TodoItem) {
+        rescheduleReminder(own: Self.reminderCandidate(todo: t), notificationId: "todo-\(t.id)",
+                           linkInfo: t.linkInfo)
+    }
+
+    func rescheduleReminder(topic t: Topic, meetingId: String) {
+        rescheduleReminder(own: Self.reminderCandidate(topic: t, meetingId: meetingId),
+                           notificationId: "topic-\(meetingId)-\(t.id)", linkInfo: t.linkInfo)
+    }
+
+    private func rescheduleReminder(own: NotificationCandidate?, notificationId: String, linkInfo: LinkInfo?) {
+        guard LinkLogic.normalize(linkInfo).linked else {
+            if let own { NotificationScheduler.shared.schedule(own) }
+            else { NotificationScheduler.shared.cancel(id: notificationId) }
+            return
+        }
+        if own == nil { NotificationScheduler.shared.cancel(id: notificationId) }
+        let others = allReminderCandidates().filter { $0.notificationId != notificationId }
+        NotificationScheduler.shared.apply(NotificationScheduler.plan((own.map { [$0] } ?? []) + others))
     }
 
     /// Zeitpunkt + Ueberschrift der naechsten Erinnerung eines Eintrags.

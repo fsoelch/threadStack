@@ -21,6 +21,8 @@ struct MeetingDetailView: View {
     @EnvironmentObject var offline: OfflineStatusStore
     @Environment(\.dismiss) private var dismiss
     @State private var discardRequest: OfflineDiscardRequest?
+    // Verlinkungskonzept: Loeschen-Abfrage fuer verknuepfte Themen aus dem Listen-Swipe/-Edit-Modus.
+    @State private var listDeleteRequest: LinkScopeRequest?
     @State private var search = ""
     @State private var showEdit = false
     @State private var showNewTopic = false
@@ -260,6 +262,7 @@ struct MeetingDetailView: View {
         .sheet(isPresented: $showBrief)    { AIBriefSheet(meetingId: current.id) }
         .sheet(isPresented: $showCapture)  { AICaptureSheet(meetingId: current.id) }
         .errorAlert($error)
+        .linkItemDialogs(request: $listDeleteRequest, onError: { self.error = $0 })
         .offlineDiscardDialog($discardRequest) { r in
             Task { do { try await state.deleteTopic(meetingId: current.id, id: r.id) }
                   catch { self.error = error.localizedDescription } }
@@ -558,23 +561,27 @@ struct MeetingDetailView: View {
     private func deleteTopic(from list: [Topic], at offsets: IndexSet, meetingId: String) {
         // Gesperrte Zeilen (offline) kommen über `.deleteDisabled` nie hier an. Lokale Themen:
         // Verwerfen mit Bestätigung; bei mehreren lokalen Offsets wird nur der erste angefragt.
-        var serverIds: [String] = []
+        // Verknuepfte Themen brauchen die Scope-Abfrage (ein Dialog gleichzeitig): bei Mehrfachauswahl
+        // wird nur das ERSTE verknuepfte Thema erfragt, weitere verknuepfte bleiben unveraendert
+        // stehen (Aktion wiederholen). Nicht verknuepfte werden direkt geloescht.
+        var plain: [LinkScopeRequest] = []
         for index in offsets {
             let t = list[index]
             switch OfflineGating.deleteMode(id: t.id, isOffline: offline.isOffline) {
-            case .server: serverIds.append(t.id)
+            case .server:
+                let r = LinkScopeRequest(kind: .delete, ref: ItemRef(refType: .topic, refId: t.id),
+                                         meetingId: meetingId, title: t.title, linkInfo: t.linkInfo)
+                if LinkUILogic.deleteNeedsScope(t.linkInfo, supportsLinking: state.supportsLinking) {
+                    if listDeleteRequest == nil { listDeleteRequest = r }
+                } else {
+                    plain.append(r)
+                }
             case .discardLocal:
                 if discardRequest == nil { discardRequest = offline.discardRequest(forEntityId: t.id, title: t.title) }
             case .disabled: break
             }
         }
-        guard !serverIds.isEmpty else { return }
-        Task {
-            for id in serverIds {
-                do { try await state.deleteTopic(meetingId: meetingId, id: id) }
-                catch { self.error = error.localizedDescription }
-            }
-        }
+        for r in plain { LinkItemExecutor.run(r, scope: .here, state: state) { self.error = $0 } }
     }
 
     private func moveTopics(in list: [Topic], from source: IndexSet, to destination: Int, meetingId: String) {
@@ -613,14 +620,24 @@ struct TopicRowView: View {
     @State private var discardRequest: OfflineDiscardRequest?
     @State private var showEdit = false
     @State private var showComplete = false
-    @State private var showShare = false
+    @State private var completeScope: LinkScope = .here
+    @State private var showLink = false
     @State private var showMove = false
     @State private var showThemes = false
     @State private var showSnooze = false
     @State private var showPush   = false
+    @State private var scopeRequest: LinkScopeRequest?
     @State private var error: String?
 
     private var themeLinks: [(theme: Theme, link: ThemeLink)] { state.themeLinks(for: topic.id) }
+
+    // Verlinkungskonzept (I3): ohne `supportsLinking` (alter Server) wird `linkInfo` ignoriert.
+    private var supportsLinking: Bool { state.supportsLinking }
+    private var linkInfo: LinkInfo? { LinkUILogic.effectiveLinkInfo(topic.linkInfo, supportsLinking: supportsLinking) }
+    private var showsLinkAction: Bool { LinkUILogic.showsLinkAction(supportsLinking: supportsLinking, isReadOnly: isReadOnly) }
+    private var showsUnlink: Bool {
+        LinkUILogic.showsUnlink(topic.linkInfo, supportsLinking: supportsLinking, isReadOnly: isReadOnly)
+    }
 
     // Offline-Gating: lokale/ausstehende Themen und Offline-Modus.
     private var pendingSummary: PendingItemSummary? { offline.summary(forEntityId: topic.id) }
@@ -630,11 +647,26 @@ struct TopicRowView: View {
         if let reason = gate.editReason { state.showToast(reason) } else { showEdit = true }
     }
 
+    /// Link-Aktionen dieser Zeile (EIN gemeinsamer Baustein, siehe `LinkItemActions`).
+    private var linkActions: LinkItemActions {
+        LinkItemActions(state: state, ref: ItemRef(refType: .topic, refId: topic.id), meetingId: meetingId,
+                        title: topic.title, linkInfo: topic.linkInfo, scopeRequest: $scopeRequest,
+                        onError: { self.error = $0 })
+    }
+
+    /// Erledigen: bei verknuepftem Item mit anderen offenen Stellen erst "Wo erledigen?" (K4).
+    private func requestComplete() {
+        linkActions.requestComplete { completeScope = .here; showComplete = true }
+    }
+
+    private func requestReopen() { linkActions.requestReopen() }
+
+    private func requestUnlink() { linkActions.requestUnlink() }
+
     private func performDelete() {
         switch gate.deleteMode {
         case .server:
-            Task { do { try await state.deleteTopic(meetingId: meetingId, id: topic.id) }
-                  catch { self.error = error.localizedDescription } }
+            linkActions.requestDelete()
         case .discardLocal:
             discardRequest = offline.discardRequest(forEntityId: topic.id, title: topic.title)
         case .disabled(let reason):
@@ -646,9 +678,11 @@ struct TopicRowView: View {
         if isReadOnly {
             rowContent
                 .opacity(topic.isSnoozed ? 0.7 : 1)
+                .linkHighlight(refId: topic.id)
         } else {
             rowContent
                 .opacity(topic.isSnoozed ? 0.7 : 1)
+                .linkHighlight(refId: topic.id)
                 .swipeActions(edge: .trailing) {
                     Button(role: .destructive) {
                         performDelete()
@@ -656,15 +690,12 @@ struct TopicRowView: View {
                     .offlineGated(gate.deleteDisabledReason)
 
                     if !topic.done {
-                        Button { showComplete = true } label: {
+                        Button { requestComplete() } label: {
                             Label("Erledigt", systemImage: "checkmark.circle")
                         }.tint(.green)
                         .offlineGated(gate.serverActionReason)
                     } else {
-                        Button {
-                            Task { do { try await state.reopenTopic(meetingId: meetingId, id: topic.id) }
-                                  catch { self.error = error.localizedDescription } }
-                        } label: { Label("Öffnen", systemImage: "arrow.uturn.left") }
+                        Button { requestReopen() } label: { Label("Öffnen", systemImage: "arrow.uturn.left") }
                         .offlineGated(gate.serverActionReason)
                     }
                 }
@@ -677,14 +708,26 @@ struct TopicRowView: View {
                 .contentShape(Rectangle())
                 .onTapGesture { requestEdit() }
                 .accessibilityAction(named: "Bearbeiten") { requestEdit() }
+                .accessibilityAction(named: LinkUILogic.accessibilityActionLink) {
+                    guard showsLinkAction else { return }
+                    if let reason = gate.serverActionReason { state.showToast(reason) } else { showLink = true }
+                }
+                .linkItemDialogs(request: $scopeRequest,
+                                 onComplete: { scope in completeScope = scope; showComplete = true },
+                                 onError: { self.error = $0 })
                 .offlineDiscardDialog($discardRequest) { r in
                     Task { do { try await state.deleteTopic(meetingId: meetingId, id: r.id) }
                           catch { self.error = error.localizedDescription } }
                 }
                 .contextMenu { contextMenuItems }
                 .sheet(isPresented: $showEdit)     { TopicFormView(meetingId: meetingId, topic: topic) }
-                .sheet(isPresented: $showComplete) { CompleteSheet(meetingId: meetingId, topicId: topic.id) }
-                .sheet(isPresented: $showShare)    { ShareTopicSheet(meetingId: meetingId, topicId: topic.id) }
+                .sheet(isPresented: $showComplete) {
+                    CompleteSheet(meetingId: meetingId, topicId: topic.id, scope: completeScope, linkInfo: linkInfo)
+                }
+                .sheet(isPresented: $showLink) {
+                    LinkItemSheet(ref: ItemRef(refType: .topic, refId: topic.id), title: topic.title,
+                                  linkInfo: topic.linkInfo, isPrivate: topic.isPrivate, legacyMeetingId: meetingId)
+                }
                 .sheet(isPresented: $showMove)     { MoveItemSheet(type: .topic(meetingId: meetingId, id: topic.id)) }
                 .sheet(isPresented: $showThemes)   { ThemeLinkSheet(refType: "topic", refId: topic.id, title: topic.title) }
                 .sheet(isPresented: $showSnooze)   { SnoozeSheet(onSnooze: { until in
@@ -719,6 +762,10 @@ struct TopicRowView: View {
                             .lineLimit(2)
                     }
 
+                    // Faelligkeit an Themen (K8): gleicher Baustein wie bei ToDos.
+                    if !topic.done, dueDateFormatted(topic.dueDate) != nil {
+                        DueBadgeView(dueDate: topic.dueDate)
+                    }
                     if topic.isSnoozed, let wake = topic.snoozeWakeFormatted {
                         Label("Wacht auf am \(wake)", systemImage: "moon.zzz.fill")
                             .scaledFont(.caption2).foregroundStyle(.secondary)
@@ -744,14 +791,20 @@ struct TopicRowView: View {
                         }
                     }
 
-                    // Shared with other meetings
-                    let sharedIn = state.meetings.filter {
-                        $0.id != meetingId && $0.topics.contains(where: { $0.groupId != nil && $0.groupId == topic.groupId })
-                    }
-                    if topic.groupId != nil && !sharedIn.isEmpty {
-                        ForEach(sharedIn) { m in
-                            Label(m.title, systemImage: "link")
-                                .scaledFont(.caption2).foregroundStyle(DS.accent)
+                    // Verlinkungskonzept: "Auch in: ..." (ersetzt die groupId-basierte Zeile).
+                    if supportsLinking {
+                        LinkedPlacementsHintView(linkInfo: linkInfo, isReadOnly: isReadOnly)
+                        OnlyHereDoneBadge(linkInfo: linkInfo)
+                    } else {
+                        // Alter Server: Verhalten wie bisher (geteilte Themen ueber groupId).
+                        let sharedIn = state.meetings.filter {
+                            $0.id != meetingId && $0.topics.contains(where: { $0.groupId != nil && $0.groupId == topic.groupId })
+                        }
+                        if topic.groupId != nil && !sharedIn.isEmpty {
+                            ForEach(sharedIn) { m in
+                                Label(m.title, systemImage: "link")
+                                    .scaledFont(.caption2).foregroundStyle(DS.accent)
+                            }
                         }
                     }
                     // Archivierte Meetings (isReadOnly): kein Composer, keine
@@ -767,7 +820,7 @@ struct TopicRowView: View {
                 }
                 Spacer()
                 // Todo pin
-                if topic.isTodo {
+                if topic.isTodo && !supportsLinking {
                     Image(systemName: "pin.fill").font(.caption).foregroundStyle(.green)
                 }
             }
@@ -820,8 +873,19 @@ struct TopicRowView: View {
             .offlineGated(gate.editReason)
         Button { showThemes = true } label: { Label("Topic zuweisen", systemImage: "tag") }
             .offlineGated(gate.serverActionReason)
-        Button { showShare = true } label: { Label("Teilen", systemImage: "link") }
-            .offlineGated(gate.serverActionReason)
+        if supportsLinking {
+            if showsLinkAction {
+                Button { showLink = true } label: { Label(LinkUILogic.menuLink, systemImage: "link") }
+                    .offlineGated(gate.serverActionReason)
+            }
+            if showsUnlink {
+                Button { requestUnlink() } label: { Label(LinkUILogic.menuUnlink, systemImage: "link.badge.plus") }
+                    .offlineGated(gate.serverActionReason)
+            }
+        } else {
+            Button { showLink = true } label: { Label("Teilen", systemImage: "link") }
+                .offlineGated(gate.serverActionReason)
+        }
         Button { showMove = true } label: { Label("Verschieben", systemImage: "arrow.right") }
             .offlineGated(gate.serverActionReason)
         if !topic.done {
@@ -831,22 +895,22 @@ struct TopicRowView: View {
         Divider()
         Button { showSnooze = true } label: { Label(topic.isSnoozed ? "Wecken" : "Schlafen legen", systemImage: "moon.zzz.fill") }
             .offlineGated(gate.serverActionReason)
-        Button {
-            Task { do { try await state.toggleTopicTodo(meetingId: meetingId, id: topic.id) }
-                  catch { self.error = error.localizedDescription } }
-        } label: {
-            Label(topic.isTodo ? "Aus Todos entfernen" : "Als Todo markieren", systemImage: topic.isTodo ? "pin.slash" : "pin")
+        if !supportsLinking {
+            // Alter Server: "Als Todo markieren" wie bisher; mit Verlinkungskonzept entfaellt es (A-ARCH-9).
+            Button {
+                Task { do { try await state.toggleTopicTodo(meetingId: meetingId, id: topic.id) }
+                      catch { self.error = error.localizedDescription } }
+            } label: {
+                Label(topic.isTodo ? "Aus Todos entfernen" : "Als Todo markieren", systemImage: topic.isTodo ? "pin.slash" : "pin")
+            }
+            .offlineGated(gate.serverActionReason)
         }
-        .offlineGated(gate.serverActionReason)
         Divider()
         if !topic.done {
-            Button { showComplete = true } label: { Label("Als erledigt markieren", systemImage: "checkmark.circle") }
+            Button { requestComplete() } label: { Label("Als erledigt markieren", systemImage: "checkmark.circle") }
                 .offlineGated(gate.serverActionReason)
         } else {
-            Button {
-                Task { do { try await state.reopenTopic(meetingId: meetingId, id: topic.id) }
-                      catch { self.error = error.localizedDescription } }
-            } label: { Label("Wieder öffnen", systemImage: "arrow.uturn.left") }
+            Button { requestReopen() } label: { Label("Wieder öffnen", systemImage: "arrow.uturn.left") }
             .offlineGated(gate.serverActionReason)
         }
         Divider()

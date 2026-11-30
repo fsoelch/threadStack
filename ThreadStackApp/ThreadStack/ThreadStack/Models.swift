@@ -162,20 +162,11 @@ struct TodoItem: Identifiable, Codable, Equatable {
         return "9999-12-31"
     }
 
-    var dueDateFormatted: String? {
-        guard let d = dueDate, !d.isEmpty else { return nil }
-        return formatDateOnly(String(d.prefix(10)))
-    }
+    /// Delegiert an die freie Funktion (gleiche Regel fuer Todos und Themen).
+    var dueDateFormatted: String? { ThreadStack.dueDateFormatted(dueDate) }
 
     /// nil = kein Datum, true = überfällig, false = fällig oder zukünftig
-    var dueStatus: DueStatus {
-        guard let d = dueDate, !d.isEmpty else { return .none }
-        let due = String(d.prefix(10))
-        let today = todayString()
-        if due < today { return .overdue }
-        if due == today { return .today }
-        return .future
-    }
+    var dueStatus: DueStatus { ThreadStack.dueStatus(for: dueDate) }
 
     // Arbeitspaket A3: additiv, vom Server optional in GET /api/todos eingebettet
     // (siehe ProgressModels.swift). Synthesized Codable dekodiert ein optionales
@@ -195,6 +186,21 @@ struct TodoItem: Identifiable, Codable, Equatable {
 }
 
 enum DueStatus { case none, overdue, today, future }
+
+/// Faelligkeit relativ zu "heute" (`yyyy-MM-dd`-Praefix); fuer Todos UND Themen.
+func dueStatus(for dueDate: String?, today: String = String(todayString())) -> DueStatus {
+    guard let d = dueDate, !d.isEmpty else { return .none }
+    let due = String(d.prefix(10))
+    if due < today { return .overdue }
+    if due == today { return .today }
+    return .future
+}
+
+/// Lesbares Datum der Faelligkeit, `nil` ohne Faelligkeit.
+func dueDateFormatted(_ dueDate: String?) -> String? {
+    guard let d = dueDate, !d.isEmpty else { return nil }
+    return formatDateOnly(String(d.prefix(10)))
+}
 
 // MARK: - Theme
 

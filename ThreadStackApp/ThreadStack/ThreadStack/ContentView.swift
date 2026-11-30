@@ -111,6 +111,7 @@ struct ContentView: View {
             // Detail column - Offline-Statusleiste GENAU EINMAL (macOS-Layout), oberhalb der Detailspalte.
             VStack(spacing: 0) {
                 OfflineStatusBanner()
+                LinkMigrationNoticeView()
                 detailView
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
             }
@@ -132,6 +133,7 @@ struct ContentView: View {
         // im zusammengeklappten iPhone-Layout (Sidebar/Detail) sichtbar bleibt.
         VStack(spacing: 0) {
             OfflineStatusBanner()
+            LinkMigrationNoticeView()
             iosSplitView
         }
     }

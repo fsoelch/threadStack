@@ -5,6 +5,10 @@ import SwiftUI
 struct CompleteSheet: View {
     let meetingId: String
     let topicId: String
+    /// Verlinkungskonzept: Geltungsbereich (Standard `.here` = Verhalten wie bisher) und
+    /// `linkInfo` fuer die Kontextzeile "Gilt für" (UX S5).
+    var scope: LinkScope = .here
+    var linkInfo: LinkInfo? = nil
     @EnvironmentObject var state: AppState
     @Environment(\.dismiss) var dismiss
     @State private var result = ""
@@ -15,6 +19,7 @@ struct CompleteSheet: View {
     var body: some View {
         NavigationStack {
             Form {
+                LinkScopeContextSection(scope: scope, linkInfo: linkInfo)
                 Section("Ergebnis") {
                     TextEditor(text: $result).frame(minHeight: 80)
                 }
@@ -41,73 +46,204 @@ struct CompleteSheet: View {
         let fmt = ISO8601DateFormatter(); fmt.formatOptions = [.withFullDate]
         Task {
             do {
+                let toastsBefore = state.toastQueue.count
                 try await state.completeTopic(meetingId: meetingId, id: topicId,
                                               result: result,
-                                              resultDate: fmt.string(from: resultDate))
+                                              resultDate: fmt.string(from: resultDate),
+                                              scope: scope)
+                LinkScopeContextSection.showDoneToast(state: state, scope: scope, linkInfo: linkInfo,
+                                                      toastsBefore: toastsBefore)
                 dismiss()
-            } catch { self.error = error.localizedDescription; loading = false }
+            } catch {
+                self.error = LinkUILogic.errorMessage(error, action: .complete)
+                loading = false
+            }
         }
     }
 }
 
-// MARK: - Share Topic Sheet
+/// "Gilt für: ..." (UX S5) - gemeinsam von `CompleteSheet` (Thema) und `TodoCompleteSheet` genutzt.
+/// Liefert nichts, wenn das Item nicht verknuepft ist (Verhalten wie bisher).
+struct LinkScopeContextSection: View {
+    let scope: LinkScope
+    let linkInfo: LinkInfo?
 
-struct ShareTopicSheet: View {
-    let meetingId: String
-    let topicId: String
+    /// Link-Toast nach dem Erledigen (Momentum-Toast hat Vorrang: kam ein Toast dazu, entfaellt er).
+    @MainActor static func showDoneToast(state: AppState, scope: LinkScope, linkInfo: LinkInfo?, toastsBefore: Int) {
+        guard state.supportsLinking,
+              LinkUILogic.showsLinkToast(toastCountBefore: toastsBefore, toastCountAfter: state.toastQueue.count),
+              let toast = LinkLogic.doneToast(scope: scope, linkInfo: linkInfo) else { return }
+        state.showToast(toast)
+    }
+
+    var body: some View {
+        if let line = LinkUILogic.scopeContextLine(scope: scope, linkInfo: linkInfo) {
+            Section {
+                Text(line).accessibilityAddTraits(.isStaticText)
+                if let hint = LinkUILogic.everywhereResultHint(scope: scope, linkInfo: linkInfo) {
+                    Text(hint).font(.footnote).foregroundStyle(.secondary)
+                }
+            }
+        }
+    }
+}
+
+// MARK: - Link Item Sheet (Verlinken; ersetzt ShareTopicSheet in-place)
+
+/// Verlinken-Sheet fuer Thema UND ToDo (Zielauswahl inkl. "Meine ToDos", Art-Wahl, Privat-Hinweis).
+/// Die EINE Komponente fuer alle Verlinken-Faelle (frueher `ShareTopicSheet`, K3).
+/// Alter Server (`!supportsLinking`): Legacy-Modus wie bisher - nur Meeting-Ziele ohne Art-Wahl,
+/// Titel "Thema teilen", `shareTopic`.
+struct LinkItemSheet: View {
+    let ref: ItemRef
+    let title: String
+    var linkInfo: LinkInfo? = nil
+    var isPrivate: Bool = false
+    /// Nur Legacy-Modus (alter Server): Meeting des Themas.
+    var legacyMeetingId: String? = nil
     @EnvironmentObject var state: AppState
     @Environment(\.dismiss) var dismiss
-    @State private var selectedMeetingId = ""
+    @State private var target: LinkTarget?
+    @State private var mode: LinkMode?
+    @State private var privateConfirmed = false
+    @State private var forcePrivateNotice = false
     @State private var loading = false
     @State private var error: String?
 
-    private var otherMeetings: [Meeting] { state.meetings.filter { $0.id != meetingId } }
+    private var supportsLinking: Bool { state.supportsLinking }
+
+    private var options: [LinkTargetOption] {
+        if supportsLinking { return LinkLogic.targetOptions(linkInfo: linkInfo, meetings: state.meetings) }
+        // Legacy: nur andere, nicht archivierte Meetings (wie bisher).
+        return state.meetings.filter { $0.id != legacyMeetingId && !$0.isArchived }.map {
+            LinkTargetOption(target: .meeting($0.id), title: $0.title, color: $0.color, availability: .available)
+        }
+    }
+
+    private var selectedOption: LinkTargetOption? { options.first { $0.target == target } }
+    private var allTaken: Bool { !options.contains { $0.isSelectable } }
+
+    private var needsPrivate: Bool {
+        supportsLinking && (forcePrivateNotice
+            || LinkUILogic.needsPrivateConfirmation(isPrivate: isPrivate, target: target))
+    }
+
+    private var canSubmit: Bool {
+        if !supportsLinking { return target != nil && !loading }
+        return LinkUILogic.canSubmitLink(target: target, mode: mode, needsPrivate: needsPrivate,
+                                         privateConfirmed: privateConfirmed, loading: loading)
+    }
 
     var body: some View {
         NavigationStack {
             Form {
-                Section("Meeting auswählen") {
-                    if otherMeetings.isEmpty {
-                        Text("Keine anderen Meetings vorhanden.").foregroundStyle(.secondary)
+                Section {
+                    Text(LinkUILogic.sheetIntro(title: title))
+                        .font(.footnote).foregroundStyle(.secondary)
+                }
+                Section(supportsLinking ? LinkUILogic.sheetTargetHeader : "Meeting auswählen") {
+                    if allTaken {
+                        Text(supportsLinking ? LinkLogic.allPlacesTakenText : "Keine anderen Meetings vorhanden.")
+                            .foregroundStyle(.secondary)
                     } else {
-                        ForEach(otherMeetings) { m in
-                            Button {
-                                selectedMeetingId = m.id
-                            } label: {
-                                HStack {
-                                    Circle().fill(Color(hex: m.color)).frame(width: 8, height: 8)
-                                    Text(m.title).foregroundStyle(.primary)
-                                    Spacer()
-                                    if selectedMeetingId == m.id {
-                                        Image(systemName: "checkmark").foregroundStyle(DS.accent)
-                                    }
-                                }
-                            }
+                        ForEach(options, id: \.target) { o in targetRow(o) }
+                    }
+                }
+                if supportsLinking && !allTaken {
+                    Section(LinkUILogic.sheetModeHeader) {
+                        modeRow(.copy)
+                        modeRow(.linked)
+                    }
+                    if needsPrivate {
+                        Section {
+                            Label(LinkUILogic.privateNotice(refType: ref.refType,
+                                                            targetTitle: selectedOption?.title ?? ""),
+                                  systemImage: "exclamationmark.triangle")
+                                .font(.footnote)
+                            Toggle(LinkUILogic.sheetPrivateToggle, isOn: $privateConfirmed)
                         }
                     }
                 }
-                if let error { Section { Text(error).foregroundStyle(.red).font(.footnote) } }
+                if let error {
+                    Section {
+                        Label(error, systemImage: "exclamationmark.triangle")
+                            .foregroundStyle(.red).font(.footnote)
+                            .accessibilityAddTraits(.isStaticText)
+                    }
+                }
             }
-            .navigationTitle("Thema teilen")
+            .navigationTitle(LinkUILogic.sheetTitle(refType: ref.refType, supportsLinking: supportsLinking))
             .inlineTitle()
             .toolbar {
-                ToolbarItem(placement: .cancellationAction) { Button("Abbrechen") { dismiss() } }
+                ToolbarItem(placement: .cancellationAction) { Button(LinkLogic.cancelButton) { dismiss() } }
                 ToolbarItem(placement: .confirmationAction) {
-                    Button("Teilen") { share() }
-                        .disabled(selectedMeetingId.isEmpty || loading)
+                    if loading {
+                        ProgressView()
+                    } else {
+                        Button(LinkUILogic.sheetSubmitLabel(supportsLinking: supportsLinking)) { submit() }
+                            .disabled(!canSubmit)
+                    }
                 }
             }
         }
     }
 
-    private func share() {
+    private func targetRow(_ o: LinkTargetOption) -> some View {
+        Button { target = o.target; error = nil } label: {
+            MeetingSelectionRow(title: o.title, colorHex: o.color,
+                                systemImage: o.target == .todos ? "checklist" : nil,
+                                isSelected: target == o.target, note: o.availability.label)
+        }
+        .disabled(!o.isSelectable)
+        .accessibilityLabel(LinkUILogic.targetAccessibilityLabel(o))
+        .accessibilityHint(o.isSelectable ? LinkUILogic.accessibilityHintSelect : "")
+        .accessibilityAddTraits(target == o.target ? .isSelected : [])
+    }
+
+    private func modeRow(_ m: LinkMode) -> some View {
+        Button { mode = m; error = nil } label: {
+            HStack(alignment: .top) {
+                VStack(alignment: .leading, spacing: 3) {
+                    Text(LinkUILogic.modeTitle(m)).foregroundStyle(.primary)
+                    Text(LinkUILogic.modeDescription(m)).font(.footnote).foregroundStyle(.secondary)
+                    if m == .copy {
+                        Text(LinkUILogic.copyDetails)
+                            .font(.caption).foregroundStyle(.secondary)
+                    }
+                }
+                Spacer()
+                if mode == m {
+                    Image(systemName: "checkmark").foregroundStyle(DS.accent).accessibilityHidden(true)
+                }
+            }
+            .contentShape(Rectangle())
+        }
+        .accessibilityHint(LinkUILogic.accessibilityHintSelect)
+        .accessibilityAddTraits(mode == m ? .isSelected : [])
+    }
+
+    private func submit() {
+        guard let target, canSubmit else { return }
+        let targetTitle = selectedOption?.title ?? ""
+        let confirm = needsPrivate && privateConfirmed
         loading = true
+        error = nil
         Task {
             do {
-                try await state.shareTopic(meetingId: meetingId, id: topicId,
-                                           targetMeetingId: selectedMeetingId)
+                if supportsLinking, let mode {
+                    _ = try await state.linkItem(ref, mode: mode, target: target, confirmPrivate: confirm)
+                    state.showToast(LinkUILogic.linkSuccessToast(refType: ref.refType, mode: mode,
+                                                                 targetTitle: targetTitle))
+                } else if case .meeting(let targetMeetingId) = target, let legacyMeetingId {
+                    try await state.shareTopic(meetingId: legacyMeetingId, id: ref.refId,
+                                               targetMeetingId: targetMeetingId)
+                }
                 dismiss()
-            } catch { self.error = error.localizedDescription; loading = false }
+            } catch {
+                if let e = error as? LinkAPIError, e.requiresPrivateConfirmation { forcePrivateNotice = true }
+                LinkItemExecutor.handle(error, action: .link, targetName: targetTitle, state: state) { self.error = $0 }
+                loading = false
+            }
         }
     }
 }
@@ -119,18 +255,37 @@ enum MoveItemType {
     case todo(id: String)
 }
 
-/// Gemeinsame Zeile fuer Meeting-Auswahllisten (MoveItemSheet, PendingMeetingPickerSheet):
-/// Farbpunkt, Titel, optional "aktuell", Checkmark bei Auswahl.
+/// Gemeinsame Zeile fuer Meeting-Auswahllisten (MoveItemSheet, PendingMeetingPickerSheet,
+/// LinkItemSheet): Farbpunkt (oder Symbol, z.B. "Meine ToDos"), Titel, optionaler Zusatz
+/// ("aktuell", "bereits vorhanden"), Checkmark bei Auswahl.
 struct MeetingSelectionRow: View {
-    let meeting: Meeting
+    let title: String
+    var colorHex: String? = nil
+    var systemImage: String? = nil
     var isSelected: Bool = false
-    var isCurrent: Bool = false
+    var note: String? = nil
+
+    init(meeting: Meeting, isSelected: Bool = false, isCurrent: Bool = false) {
+        self.init(title: meeting.title, colorHex: meeting.color, isSelected: isSelected,
+                  note: isCurrent ? "aktuell" : nil)
+    }
+
+    init(title: String, colorHex: String? = nil, systemImage: String? = nil,
+         isSelected: Bool = false, note: String? = nil) {
+        self.title = title; self.colorHex = colorHex; self.systemImage = systemImage
+        self.isSelected = isSelected; self.note = note
+    }
 
     var body: some View {
         HStack {
-            Circle().fill(Color(hex: meeting.color)).frame(width: 8, height: 8).accessibilityHidden(true)
-            Text(meeting.title).foregroundStyle(.primary)
-            if isCurrent { Text("aktuell").font(.caption).foregroundStyle(.secondary) }
+            if let systemImage {
+                Image(systemName: systemImage).font(.system(size: 11)).foregroundStyle(DS.accent)
+                    .accessibilityHidden(true)
+            } else {
+                Circle().fill(Color(hex: colorHex ?? "")).frame(width: 8, height: 8).accessibilityHidden(true)
+            }
+            Text(title).foregroundStyle(.primary)
+            if let note { Text(note).font(.caption).foregroundStyle(.secondary) }
             Spacer()
             if isSelected {
                 Image(systemName: "checkmark").foregroundStyle(DS.accent).accessibilityHidden(true)
@@ -165,7 +320,7 @@ struct MoveItemSheet: View {
                     Section {
                         Picker("Ziel", selection: $toMeeting) {
                             Text("Anderes Meeting").tag(true)
-                            Text("Persönliche Todos").tag(false)
+                            Text(LinkLogic.todosLabel).tag(false)
                         }.pickerStyle(.segmented)
                     }
                 }

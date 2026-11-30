@@ -17,6 +17,8 @@ struct ThreadStackApp: App {
     // Arbeit zur Lesbarkeit/Wartbarkeit: Graph-Zustand analog zu
     // ProgressStore/SummaryStore ausgelagert (siehe GraphStore.swift).
     @StateObject private var graphStore: GraphStore
+    // Verlinkungskonzept: Ziel-Highlight nach "Auch in"-Navigation (siehe LinkedPlacementsHintView.swift).
+    @StateObject private var linkHighlight = LinkHighlightStore()
     // Offline-Modus (Kompositionswurzel): gemeinsamer Status fuer alle Views (Banner,
     // Badges, Sperren) und der Coordinator, der Verbindung, Outbox, Sync-Motor und Snapshot steuert.
     // Der Status wird als EnvironmentObject injiziert; alle Sheets erben die Environment-Hierarchie
@@ -78,6 +80,7 @@ struct ThreadStackApp: App {
                 .environmentObject(progressStore)
                 .environmentObject(summaryStore)
                 .environmentObject(graphStore)
+                .environmentObject(linkHighlight)
                 .environmentObject(offlineStatus)
                 .onChange(of: scenePhase) { _, phase in
                     let active = phase == .active
