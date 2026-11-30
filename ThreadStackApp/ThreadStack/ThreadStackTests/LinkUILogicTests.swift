@@ -29,11 +29,30 @@ private let threeOpen = info([
     pl("d1", .todos),
 ])
 
-private func request(_ kind: LinkScopeRequest.Kind, _ i: LinkInfo?, title: String = "Budget",
-                     refType: LinkRefType = .topic) -> LinkScopeRequest {
-    LinkScopeRequest(kind: kind, refType: refType, title: title, linkInfo: i)
+/// Topic per JSON (verknuepft mit `other`, wenn gesetzt).
+private func decodeTopic(id: String, meeting: String, other: String?, otherMeeting: String?,
+                         currentArchived: Bool = false) throws -> Topic {
+    var link = ""
+    if let other, let otherMeeting {
+        link = """
+        ,"linkInfo":{"id":"it1","linked":true,"allDone":false,"placements":[
+          {"refType":"topic","refId":"\(id)","location":"meeting","meetingId":"\(meeting)","archived":\(currentArchived),"isCurrent":true},
+          {"refType":"topic","refId":"\(other)","location":"meeting","meetingId":"\(otherMeeting)","isCurrent":false}]}
+        """
+    }
+    let json = """
+    {"id":"\(id)","title":"T","description":"","done":false,"result":"","resultDate":"","createdAt":"2026-01-01"\(link)}
+    """
+    return try JSONDecoder().decode(Topic.self, from: Data(json.utf8))
 }
 
+private func request(_ kind: LinkScopeRequest.Kind, _ i: LinkInfo?, title: String = "Budget",
+                     refType: LinkRefType = .topic) -> LinkScopeRequest {
+    LinkScopeRequest(kind: kind, ref: ItemRef(refType: refType, refId: "r1"),
+                     meetingId: refType == .topic ? "mA" : nil, title: title, linkInfo: i)
+}
+
+@MainActor
 struct LinkCapabilityGatingTests {
     @Test func oldServerIgnoresLinkInfoCompletely() {
         #expect(LinkUILogic.effectiveLinkInfo(threeOpen, supportsLinking: false) == nil)
@@ -77,6 +96,7 @@ struct LinkCapabilityGatingTests {
     }
 }
 
+@MainActor
 struct LinkDialogContentTests {
     @Test func doneDialogUsesLinkLogicTextsAndNonDestructive() {
         let c = LinkUILogic.dialogContent(for: request(.done, threeOpen))
@@ -126,15 +146,28 @@ struct LinkDialogContentTests {
         #expect(msg.contains("an allen 2 Stellen gelöscht"))
         #expect(msg.contains("archivierten Meeting „Altes Meeting“"))
         #expect(msg.hasSuffix("Das kann nicht rückgängig gemacht werden."))
-        #expect(LinkUILogic.deleteFinalTitle == "Endgültig überall löschen?")
+        // Titel der zweiten Stufe wie Web: deleteChoiceTitle(T), kein eigener Titel.
+        #expect(LinkUILogic.deleteFinalTitle(request(.delete, withArchive)) == "„Budget“ löschen?")
         #expect(LinkLogic.scopeButtonDeleteEverywhereFinal == "Endgültig überall löschen")
     }
 }
 
+@MainActor
 struct LinkScopeContextTests {
     @Test func contextLineEverywhereAndHere() {
         #expect(LinkUILogic.scopeContextLine(scope: .everywhere, linkInfo: threeOpen) == "Gilt für: überall (3 Stellen)")
         #expect(LinkUILogic.scopeContextLine(scope: .here, linkInfo: threeOpen) == "Gilt für: nur „Meeting A“")
+    }
+
+    @Test func everywhereCountsOnlyActivePlacements() {
+        let withArchive = info([
+            pl("t1", meeting: "mA", title: "A", current: true),
+            pl("t2", meeting: "mB", title: "B"),
+            pl("t3", meeting: "mX", title: "Alt", archived: true),
+        ])
+        #expect(LinkLogic.activePlacementCount(withArchive) == 2)
+        #expect(LinkUILogic.scopeContextLine(scope: .everywhere, linkInfo: withArchive) == "Gilt für: überall (2 Stellen)")
+        #expect(LinkLogic.activePlacementCount(nil) == 0)
     }
 
     @Test func noContextForStandaloneOrMissingInfo() {
@@ -148,11 +181,12 @@ struct LinkScopeContextTests {
     }
 
     @Test func unlinkToast() {
-        #expect(LinkUILogic.unlinkSuccessToast(title: "Budget")
+        #expect(LinkLogic.toastUnlinked(title: "Budget")
                 == "Verknüpfung gelöst. „Budget“ ist hier jetzt eine eigene Kopie.")
     }
 }
 
+@MainActor
 struct LinkSheetLogicTests {
     @Test func submitNeedsTargetAndMode() {
         #expect(!LinkUILogic.canSubmitLink(target: nil, mode: .copy, needsPrivate: false, privateConfirmed: false, loading: false))
@@ -175,34 +209,40 @@ struct LinkSheetLogicTests {
 
     @Test func privateNoticeNamesObjectAndTarget() {
         #expect(LinkUILogic.privateNotice(refType: .todo, targetTitle: "Meeting B")
-                .hasPrefix("Dieses ToDo ist privat. Im Meeting „Meeting B“"))
+                == "Dieses ToDo ist privat. Im Meeting „Meeting B“ ist es dann ebenfalls sichtbar (z. B. im Export). Möchten Sie es trotzdem dort anzeigen?")
         #expect(LinkUILogic.privateNotice(refType: .topic, targetTitle: "X").hasPrefix("Dieses Thema ist privat."))
     }
 
-    @Test func copyDetailsMentionDueOnlyForTodoToTodos() {
-        #expect(LinkUILogic.copyDetails(sourceRefType: .todo, target: .todos).contains("Fälligkeit"))
-        #expect(!LinkUILogic.copyDetails(sourceRefType: .todo, target: .meeting("m")).contains("Fälligkeit"))
-        #expect(!LinkUILogic.copyDetails(sourceRefType: .topic, target: .todos).contains("Fälligkeit"))
-        #expect(LinkUILogic.copyDetails(sourceRefType: .topic, target: nil).contains("Zwischenstände, Anhänge, Ergebnis und Schlafen-bis werden nicht kopiert."))
+    @Test func copyDetailsAreBindingText() {
+        #expect(LinkUILogic.copyDetails == "Übernommen werden Titel, Beschreibung, Topic-Zuweisungen, Ansprechpartner und Fälligkeit. Zwischenstände, Anhänge, Ergebnis und Schlafen-bis werden nicht kopiert.")
     }
 
     @Test func titlesAndLegacyFallback() {
         #expect(LinkUILogic.sheetTitle(refType: .topic, supportsLinking: true) == "Thema verlinken")
         #expect(LinkUILogic.sheetTitle(refType: .todo, supportsLinking: true) == "ToDo verlinken")
         #expect(LinkUILogic.sheetTitle(refType: .topic, supportsLinking: false) == "Thema teilen")
+        #expect(LinkUILogic.sheetIntro(title: "Budget") == "„Budget“ an einer weiteren Stelle anzeigen.")
+        #expect(LinkUILogic.menuLink == "Verlinken …")
+        #expect(LinkUILogic.menuUnlink == "Verknüpfung lösen …")
+        #expect(LinkUILogic.moreAccessibilityLabel(hiddenCount: 2) == "2 weitere Stellen anzeigen")
         #expect(LinkUILogic.sheetSubmitLabel(supportsLinking: true) == "Verlinken")
         #expect(LinkUILogic.sheetSubmitLabel(supportsLinking: false) == "Teilen")
         #expect(LinkUILogic.modeTitle(.copy) == "Als Kopie anlegen")
         #expect(LinkUILogic.modeTitle(.linked) == "Verknüpft anzeigen")
     }
 
-    @Test func successToasts() {
+    @Test func linkAndCopyToastsHaveTrailingPeriod() {
         #expect(LinkUILogic.linkSuccessToast(refType: .topic, mode: .linked, targetTitle: "B")
-                == "Thema verlinkt: erscheint jetzt auch in „B“")
+                == "Thema verlinkt: erscheint jetzt auch in „B“.")
         #expect(LinkUILogic.linkSuccessToast(refType: .todo, mode: .linked, targetTitle: "B")
-                == "ToDo verlinkt: erscheint jetzt auch in „B“")
+                == "ToDo verlinkt: erscheint jetzt auch in „B“.")
         #expect(LinkUILogic.linkSuccessToast(refType: .topic, mode: .copy, targetTitle: "B")
-                == "Kopie in „B“ angelegt")
+                == "Kopie in „B“ angelegt.")
+    }
+
+    @Test func momentumToastHasPrecedence() {
+        #expect(LinkUILogic.showsLinkToast(toastCountBefore: 0, toastCountAfter: 0))
+        #expect(!LinkUILogic.showsLinkToast(toastCountBefore: 0, toastCountAfter: 1))
     }
 
     @Test func disabledRowsExplainThemselvesInVoiceOver() {
@@ -226,6 +266,7 @@ struct LinkSheetLogicTests {
     }
 }
 
+@MainActor
 struct LinkErrorMessageTests {
     @Test func linkApiErrorsMapToBindingTexts() {
         #expect(LinkUILogic.errorMessage(LinkAPIError(code: .alreadyPlaced, action: .link), action: .link)
@@ -265,6 +306,7 @@ struct LinkErrorMessageTests {
     }
 }
 
+@MainActor
 struct LinkedPlacementsHintLogicTests {
     @Test func entriesListOnlyOtherPlacementsWithStatusText() {
         let i = info([
@@ -337,6 +379,7 @@ struct LinkedPlacementsHintLogicTests {
     }
 }
 
+@MainActor
 struct TopicFormDueLogicTests {
     @Test func valueRoundTripsDateOnlyAndReminder() {
         let dateOnly = DueAndPrivateValue(dueString: "2026-12-01", isPrivate: true)
@@ -372,14 +415,17 @@ struct TopicFormDueLogicTests {
     }
 }
 
+@MainActor
 struct DueBadgeAndNoticeLogicTests {
     @Test func dueStatusRelativeToToday() {
-        #expect(DueBadgeView.status(dueDate: nil) == .none)
-        #expect(DueBadgeView.status(dueDate: "", today: "2026-05-05") == .none)
-        #expect(DueBadgeView.status(dueDate: "2026-05-04", today: "2026-05-05") == .overdue)
-        #expect(DueBadgeView.status(dueDate: "2026-05-05T10:00:00Z", today: "2026-05-05") == .today)
-        #expect(DueBadgeView.status(dueDate: "2026-05-06", today: "2026-05-05") == .future)
-        #expect(DueBadgeView.formatted(dueDate: nil) == nil)
+        #expect(dueStatus(for: nil) == .none)
+        #expect(dueStatus(for: "", today: "2026-05-05") == .none)
+        #expect(dueStatus(for: "2026-05-04", today: "2026-05-05") == .overdue)
+        #expect(dueStatus(for: "2026-05-05T10:00:00Z", today: "2026-05-05") == .today)
+        #expect(dueStatus(for: "2026-05-06", today: "2026-05-05") == .future)
+        #expect(dueDateFormatted(nil) == nil)
+        #expect(dueDateFormatted("") == nil)
+        #expect(dueDateFormatted("2026-05-06") != nil)
     }
 
     @Test func dueLabels() {
@@ -388,28 +434,110 @@ struct DueBadgeAndNoticeLogicTests {
         #expect(DueBadgeView.label(status: .future, text: "1.5.") == "Fällig: 1.5.")
     }
 
+    @Test func dateOnlyFormatRoundTrips() {
+        let d = DateOnlyFormat.parse("2026-12-01T09:30:00Z")
+        #expect(d != nil)
+        #expect(DateOnlyFormat.format(d!) == "2026-12-01")
+        #expect(DateOnlyFormat.parse("kaputt") == nil)
+    }
+
     @Test func navigationAnnouncement() {
-        #expect(LinkUILogic.navigationAnnouncement(refType: .topic, label: "Meeting B") == "Thema geöffnet in Meeting B")
-        #expect(LinkUILogic.navigationAnnouncement(refType: .todo, label: "Meine ToDos") == "ToDo geöffnet in Meine ToDos")
+        #expect(LinkUILogic.navigationAnnouncement(refType: .topic, label: "Meeting B") == "Thema geöffnet in „Meeting B“")
+        #expect(LinkUILogic.navigationAnnouncement(refType: .todo, label: "Meine ToDos") == "ToDo geöffnet in „Meine ToDos“")
         #expect(LinkUILogic.highlightDuration == 2)
     }
 
-    @Test func migrationNoticeShownOnlyOnceAndWithCapability() {
-        #expect(LinkUILogic.shouldShowMigrationNotice(supportsLinking: true, loggedIn: true, dismissed: false))
-        #expect(!LinkUILogic.shouldShowMigrationNotice(supportsLinking: true, loggedIn: true, dismissed: true))
-        #expect(!LinkUILogic.shouldShowMigrationNotice(supportsLinking: false, loggedIn: true, dismissed: false))
-        #expect(!LinkUILogic.shouldShowMigrationNotice(supportsLinking: true, loggedIn: false, dismissed: false))
-        #expect(LinkUILogic.migrationNoticeKey(username: "a") != LinkUILogic.migrationNoticeKey(username: "b"))
+    @Test func migrationNoticeShownOnlyOnceWithCapabilityAndLinkedItem() {
+        func show(_ s: Bool, _ l: Bool, _ d: Bool, _ h: Bool) -> Bool {
+            LinkUILogic.shouldShowMigrationNotice(supportsLinking: s, loggedIn: l, dismissed: d, hasLinkedItem: h)
+        }
+        #expect(show(true, true, false, true))
+        #expect(!show(true, true, true, true))
+        #expect(!show(false, true, false, true))
+        #expect(!show(true, false, false, true))
+        #expect(!show(true, true, false, false))
+        #expect(LinkUILogic.migrationNoticeKey(username: "a") == "linkMigrationNoticeDismissed.a")
         #expect(LinkUILogic.migrationNoticeText.contains("„verknüpfte Items“"))
     }
 
-    @MainActor @Test func reminderCandidateDedupesLinkedItemsByLinkId() {
-        let li = LinkInfo(id: "it1", linked: true, allDone: false, placements: [
-            LinkPlacement(refType: .topic, refId: "t1", location: .meeting, meetingId: "m1", isCurrent: true),
-            LinkPlacement(refType: .topic, refId: "t2", location: .meeting, meetingId: "m2"),
-        ])
-        #expect(LinkLogic.notificationKey(linkInfo: li, refType: .topic, refId: "t1") == "it1")
-        #expect(LinkLogic.notificationKey(linkInfo: nil, refType: .todo, refId: "x") == "todo:x")
+    @Test func hasLinkedItemDetectsTopicsAndTodos() throws {
+        let linked = try decodeTopic(id: "t1", meeting: "m1", other: "t2", otherMeeting: "m2")
+        let plain = try decodeTopic(id: "p1", meeting: "m1", other: nil, otherMeeting: nil)
+        let m = OfflineTestSupport.meeting("m1", topics: [plain])
+        #expect(!LinkUILogic.hasLinkedItem(meetings: [m], todos: []))
+        let m2 = OfflineTestSupport.meeting("m1", topics: [plain, linked])
+        #expect(LinkUILogic.hasLinkedItem(meetings: [m2], todos: []))
+    }
+
+    @Test func linkedTopicsAreDedupedByLinkIdWithActiveRepresentative() throws {
+        let a = try decodeTopic(id: "t1", meeting: "m1", other: "t2", otherMeeting: "m2")
+        let b = try decodeTopic(id: "t2", meeting: "m2", other: "t1", otherMeeting: "m1")
+        let plain = try decodeTopic(id: "p1", meeting: "m1", other: nil, otherMeeting: nil)
+        let out = LinkUILogic.dedupeLinkedTopics([(a, "m1"), (b, "m2"), (plain, "m1")])
+        #expect(out.map(\.topic.id) == ["t1", "p1"])
+        // Erste Ablage archiviert -> aktive Ablage wird Repraesentant.
+        let archivedFirst = try decodeTopic(id: "t1", meeting: "m1", other: "t2", otherMeeting: "m2", currentArchived: true)
+        let out2 = LinkUILogic.dedupeLinkedTopics([(archivedFirst, "m1"), (b, "m2")])
+        #expect(out2.map(\.topic.id) == ["t2"])
+    }
+
+    @Test func reminderCandidateDedupesLinkedItemsByLinkId() throws {
+        let wake = "2099-01-01T09:00:00.000Z"
+        func topic(_ id: String, _ meeting: String) throws -> Topic {
+            let json = """
+            {"id":"\(id)","title":"T","description":"","done":false,"result":"","resultDate":"",
+             "createdAt":"2026-01-01","snoozedUntil":"\(wake)",
+             "linkInfo":{"id":"it1","linked":true,"allDone":false,"placements":[
+               {"refType":"topic","refId":"t1","location":"meeting","meetingId":"m1","isCurrent":\(id == "t1")},
+               {"refType":"topic","refId":"t2","location":"meeting","meetingId":"m2","isCurrent":\(id == "t2")}]}}
+            """
+            return try JSONDecoder().decode(Topic.self, from: Data(json.utf8))
+        }
+        let c1 = try #require(AppState.reminderCandidate(topic: topic("t1", "m1"), meetingId: "m1"))
+        let c2 = try #require(AppState.reminderCandidate(topic: topic("t2", "m2"), meetingId: "m2"))
+        #expect(c1.key == "it1" && c2.key == "it1")
+        #expect(c1.notificationId == "topic-m1-t1" && c2.notificationId == "topic-m2-t2")
+        let plan = NotificationScheduler.plan([c1, c2])
+        #expect(plan.schedule.map(\.notificationId) == ["topic-m1-t1"])
+        #expect(plan.cancel == ["topic-m2-t2"])
         #expect(NotificationScheduler.reminderTitle == "ThreadStack — Erinnerung")
+    }
+}
+
+@MainActor
+struct LinkToastTextTests {
+    private let i = info([
+        pl("t1", meeting: "mA", title: "Meeting A", current: true),
+        pl("t2", meeting: "mB", title: "Meeting B"),
+        pl("d", .todos),
+    ])
+
+    @Test func doneToasts() {
+        #expect(LinkLogic.doneToast(scope: .everywhere, linkInfo: i) == "Überall erledigt.")
+        #expect(LinkLogic.doneToast(scope: .here, linkInfo: i)
+                == "In „Meeting A“ erledigt. Weiterhin offen in: Meeting B, Meine ToDos.")
+        let lastOpen = info([pl("t1", meeting: "mA", title: "Meeting A", current: true),
+                             pl("t2", meeting: "mB", title: "Meeting B", done: true)])
+        #expect(LinkLogic.doneToast(scope: .here, linkInfo: lastOpen)
+                == "Erledigt. Damit ist das Item an allen Stellen erledigt.")
+        let archivedOpen = info([pl("t1", meeting: "mA", title: "A", current: true),
+                                 pl("t2", meeting: "mX", title: "Alt", archived: true)])
+        #expect(LinkLogic.doneToast(scope: .here, linkInfo: archivedOpen)
+                == "Erledigt. Damit ist das Item an allen Stellen erledigt.")
+        #expect(LinkLogic.doneToast(scope: .here, linkInfo: nil) == nil)
+    }
+
+    @Test func deleteToasts() {
+        #expect(LinkLogic.deleteToast(scope: .here, title: "Budget", linkInfo: i)
+                == "Aus „Meeting A“ entfernt. Weiterhin vorhanden in: Meeting B, Meine ToDos.")
+        #expect(LinkLogic.deleteToast(scope: .everywhere, title: "Budget", linkInfo: i)
+                == "„Budget“ wurde an allen Stellen gelöscht.")
+        let single = info([pl("t1", meeting: "mA", current: true)])
+        #expect(LinkLogic.deleteToast(scope: .here, title: "x", linkInfo: single) == nil)
+    }
+
+    @Test func linkedAndCopiedToastsAreInLinkLogic() {
+        #expect(LinkLogic.toastLinked(refType: .topic, target: "B") == "Thema verlinkt: erscheint jetzt auch in „B“.")
+        #expect(LinkLogic.toastCopied(target: "B") == "Kopie in „B“ angelegt.")
     }
 }

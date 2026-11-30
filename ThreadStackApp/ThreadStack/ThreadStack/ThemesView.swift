@@ -215,8 +215,17 @@ struct ThemeDetailScreen: View {
                                               hasContent: hasLoaded,
                                               loadFailedOffline: loadFailedOffline)
     }
+    /// Verknuepfte Meeting-Themen des Topics; ein verknuepftes Item erscheint nur EINMAL
+    /// (gruppiert ueber `linkInfo.id`, Repraesentant = erste nicht archivierte Ablage).
     private var linkedMeetingTopics: [(type: String, title: String, meetingId: String?)] {
-        state.themeLinksForTheme(themeId: themeId).filter { $0.type == "topic" }
+        guard let theme = state.themes.first(where: { $0.id == themeId }) else { return [] }
+        var items: [(topic: Topic, meetingId: String)] = []
+        for link in theme.links where link.refType == "topic" {
+            for m in state.meetings {
+                if let t = m.topics.first(where: { $0.id == link.refId }) { items.append((t, m.id)); break }
+            }
+        }
+        return LinkUILogic.dedupeLinkedTopics(items).map { (type: "topic", title: $0.topic.title, meetingId: $0.meetingId) }
     }
 
     var body: some View {

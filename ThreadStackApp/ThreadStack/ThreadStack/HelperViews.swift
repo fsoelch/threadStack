@@ -46,10 +46,13 @@ struct CompleteSheet: View {
         let fmt = ISO8601DateFormatter(); fmt.formatOptions = [.withFullDate]
         Task {
             do {
+                let toastsBefore = state.toastQueue.count
                 try await state.completeTopic(meetingId: meetingId, id: topicId,
                                               result: result,
                                               resultDate: fmt.string(from: resultDate),
                                               scope: scope)
+                LinkScopeContextSection.showDoneToast(state: state, scope: scope, linkInfo: linkInfo,
+                                                      toastsBefore: toastsBefore)
                 dismiss()
             } catch {
                 self.error = LinkUILogic.errorMessage(error, action: .complete)
@@ -64,6 +67,14 @@ struct CompleteSheet: View {
 struct LinkScopeContextSection: View {
     let scope: LinkScope
     let linkInfo: LinkInfo?
+
+    /// Link-Toast nach dem Erledigen (Momentum-Toast hat Vorrang: kam ein Toast dazu, entfaellt er).
+    @MainActor static func showDoneToast(state: AppState, scope: LinkScope, linkInfo: LinkInfo?, toastsBefore: Int) {
+        guard state.supportsLinking,
+              LinkUILogic.showsLinkToast(toastCountBefore: toastsBefore, toastCountAfter: state.toastQueue.count),
+              let toast = LinkLogic.doneToast(scope: scope, linkInfo: linkInfo) else { return }
+        state.showToast(toast)
+    }
 
     var body: some View {
         if let line = LinkUILogic.scopeContextLine(scope: scope, linkInfo: linkInfo) {
@@ -127,7 +138,7 @@ struct LinkItemSheet: View {
         NavigationStack {
             Form {
                 Section {
-                    Text("„\(title)“ an einer weiteren Stelle anzeigen.")
+                    Text(LinkUILogic.sheetIntro(title: title))
                         .font(.footnote).foregroundStyle(.secondary)
                 }
                 Section(supportsLinking ? LinkUILogic.sheetTargetHeader : "Meeting auswählen") {
@@ -161,7 +172,7 @@ struct LinkItemSheet: View {
                     }
                 }
             }
-            .navigationTitle(LinkUILogic.sheetNavTitle(supportsLinking: supportsLinking))
+            .navigationTitle(LinkUILogic.sheetTitle(refType: ref.refType, supportsLinking: supportsLinking))
             .inlineTitle()
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) { Button(LinkLogic.cancelButton) { dismiss() } }
@@ -185,7 +196,7 @@ struct LinkItemSheet: View {
         }
         .disabled(!o.isSelectable)
         .accessibilityLabel(LinkUILogic.targetAccessibilityLabel(o))
-        .accessibilityHint(o.isSelectable ? "Doppeltippen zum Auswählen" : "")
+        .accessibilityHint(o.isSelectable ? LinkUILogic.accessibilityHintSelect : "")
         .accessibilityAddTraits(target == o.target ? .isSelected : [])
     }
 
@@ -196,7 +207,7 @@ struct LinkItemSheet: View {
                     Text(LinkUILogic.modeTitle(m)).foregroundStyle(.primary)
                     Text(LinkUILogic.modeDescription(m)).font(.footnote).foregroundStyle(.secondary)
                     if m == .copy {
-                        Text(LinkUILogic.copyDetails(sourceRefType: ref.refType, target: target))
+                        Text(LinkUILogic.copyDetails)
                             .font(.caption).foregroundStyle(.secondary)
                     }
                 }
@@ -207,7 +218,7 @@ struct LinkItemSheet: View {
             }
             .contentShape(Rectangle())
         }
-        .accessibilityHint("Doppeltippen zum Auswählen")
+        .accessibilityHint(LinkUILogic.accessibilityHintSelect)
         .accessibilityAddTraits(mode == m ? .isSelected : [])
     }
 
@@ -230,8 +241,7 @@ struct LinkItemSheet: View {
                 dismiss()
             } catch {
                 if let e = error as? LinkAPIError, e.requiresPrivateConfirmation { forcePrivateNotice = true }
-                if LinkUILogic.shouldReload(error) { Task { await state.refreshAll(showSpinner: false) } }
-                self.error = LinkUILogic.errorMessage(error, action: .link, targetName: targetTitle)
+                LinkItemExecutor.handle(error, action: .link, targetName: targetTitle, state: state) { self.error = $0 }
                 loading = false
             }
         }

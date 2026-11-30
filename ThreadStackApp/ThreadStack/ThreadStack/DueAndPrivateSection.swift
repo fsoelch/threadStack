@@ -23,7 +23,7 @@ struct DueAndPrivateValue: Equatable {
         guard let s = dueString, !s.isEmpty else { return }
         if s.count > 10, let d = parseFlexDate(s) {
             hasDueDate = true; dueDate = d; reminderEnabled = true
-        } else if let d = Self.parseDate(s) {
+        } else if let d = DateOnlyFormat.parse(s) {
             hasDueDate = true; dueDate = d
         }
     }
@@ -31,28 +31,12 @@ struct DueAndPrivateValue: Equatable {
     /// Wert fuer den Server: `nil` = keine Faelligkeit.
     var dueString: String? {
         guard hasDueDate else { return nil }
-        return reminderEnabled ? ISO8601DateFormatter().string(from: dueDate) : Self.formatDate(dueDate)
+        return reminderEnabled ? ISO8601DateFormatter().string(from: dueDate) : DateOnlyFormat.format(dueDate)
     }
 
     /// Wert fuer PUT, wenn zuvor eine Faelligkeit existierte: leerer String loescht sie serverseitig.
     func dueStringForUpdate(hadDueDate: Bool) -> String? {
         dueString ?? (hadDueDate ? "" : nil)
-    }
-
-    static func parseDate(_ s: String) -> Date? {
-        let f = DateFormatter()
-        f.locale = Locale(identifier: "en_US_POSIX")
-        f.calendar = Calendar(identifier: .gregorian)
-        f.dateFormat = "yyyy-MM-dd"
-        return f.date(from: String(s.prefix(10)))
-    }
-
-    static func formatDate(_ d: Date) -> String {
-        let f = DateFormatter()
-        f.locale = Locale(identifier: "en_US_POSIX")
-        f.calendar = Calendar(identifier: .gregorian)
-        f.dateFormat = "yyyy-MM-dd"
-        return f.string(from: d)
     }
 }
 
@@ -90,20 +74,6 @@ struct DueAndPrivateSection: View {
 struct DueBadgeView: View {
     let dueDate: String?
 
-    /// Status gegen "heute" (`yyyy-MM-dd`-Praefix wie `TodoItem.dueStatus`).
-    static func status(dueDate: String?, today: String = String(todayString())) -> DueStatus {
-        guard let d = dueDate, !d.isEmpty else { return .none }
-        let due = String(d.prefix(10))
-        if due < today { return .overdue }
-        if due == today { return .today }
-        return .future
-    }
-
-    static func formatted(dueDate: String?) -> String? {
-        guard let d = dueDate, !d.isEmpty else { return nil }
-        return formatDateOnly(String(d.prefix(10)))
-    }
-
     static func label(status: DueStatus, text: String) -> String {
         switch status {
         case .overdue: return "Überfällig: \(text)"
@@ -113,8 +83,8 @@ struct DueBadgeView: View {
     }
 
     var body: some View {
-        if let text = Self.formatted(dueDate: dueDate) {
-            let status = Self.status(dueDate: dueDate)
+        if let text = dueDateFormatted(dueDate) {
+            let status = dueStatus(for: dueDate)
             let (bg, fg): (Color, Color) = {
                 switch status {
                 case .overdue: return (DS.dangerBg, DS.dangerFg)
@@ -126,11 +96,7 @@ struct DueBadgeView: View {
                 Image(systemName: "calendar").font(.system(size: 9))
                 Text(Self.label(status: status, text: text))
             }
-            .scaledFont(.caption2).fontWeight(.medium)
-            .padding(.horizontal, 6).padding(.vertical, 2)
-            .background(bg)
-            .foregroundStyle(fg)
-            .clipShape(Capsule())
+            .capsuleBadge(background: bg, foreground: fg)
         }
     }
 }

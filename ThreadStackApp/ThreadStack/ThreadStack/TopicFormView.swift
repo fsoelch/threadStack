@@ -326,16 +326,11 @@ struct TopicFormView: View {
         await progressComposer.commit(store: progressStore, refType: "topic", refId: refId, hasSnooze: hasSnooze)
     }
 
-    /// Erinnerung ueber die gemeinsame Quelle (`AppState.reminderCandidate`): plant genau einen
-    /// Kandidaten bzw. storniert. Dedupe verknuepfter Items laeuft ueber `LinkLogic.notificationKey`.
+    /// Erinnerung mit den Formularwerten ueber die gemeinsame Quelle (`AppState.rescheduleReminder`).
     private func scheduleReminder(base: Topic, title: String, snooze: String?, due: String?, isPrivate: Bool) {
         var item = base
         item.title = title; item.snoozedUntil = snooze; item.dueDate = due; item.isPrivate = isPrivate
-        if let c = AppState.reminderCandidate(topic: item, meetingId: meetingId) {
-            NotificationScheduler.shared.schedule(c)
-        } else {
-            NotificationScheduler.shared.cancel(id: "topic-\(meetingId)-\(base.id)")
-        }
+        state.rescheduleReminder(topic: item, meetingId: meetingId)
     }
 
     private func handleCancelTapped() {
@@ -355,29 +350,13 @@ struct TopicFormView: View {
         if let s = t.snoozedUntil, !s.isEmpty {
             if s.count > 10, let d = parseFlexDate(s) {
                 hasSnooze = true; snoozeDate = d; snoozeHasTime = true
-            } else if let d = Self.parseDate(s) {
+            } else if let d = DateOnlyFormat.parse(s) {
                 hasSnooze = true; snoozeDate = d
             }
         }
         detailsExpanded = TopicFormDetailsSummary.isExpandedByDefault(
             hasSnooze: hasSnooze, hasDueDate: supportsLinking && duePrivate.hasDueDate,
             isPrivate: supportsLinking && duePrivate.isPrivate)
-    }
-
-    private static func parseDate(_ s: String) -> Date? {
-        let f = DateFormatter()
-        f.locale = Locale(identifier: "en_US_POSIX")
-        f.calendar = Calendar(identifier: .gregorian)
-        f.dateFormat = "yyyy-MM-dd"
-        return f.date(from: String(s.prefix(10)))
-    }
-
-    private static func formatDate(_ d: Date) -> String {
-        let f = DateFormatter()
-        f.locale = Locale(identifier: "en_US_POSIX")
-        f.calendar = Calendar(identifier: .gregorian)
-        f.dateFormat = "yyyy-MM-dd"
-        return f.string(from: d)
     }
 
     /// Liefert die zu speichernde Beschreibung als HTML — siehe
@@ -391,7 +370,7 @@ struct TopicFormView: View {
     private func save() {
         loading = true
         let snooze: String? = hasSnooze
-            ? (snoozeHasTime ? ISO8601DateFormatter().string(from: snoozeDate) : Self.formatDate(snoozeDate))
+            ? (snoozeHasTime ? ISO8601DateFormatter().string(from: snoozeDate) : DateOnlyFormat.format(snoozeDate))
             : nil
         let formTitle = title
         // Verlinkungskonzept: Faelligkeit/Privat nur mit Capability senden (alter Server kennt sie nicht).
@@ -430,6 +409,9 @@ struct TopicFormView: View {
                     if let known = state.meetings.first(where: { $0.id == meetingId })?.topics.first(where: { $0.id == existingId }) {
                         scheduleReminder(base: known, title: formTitle, snooze: snooze, due: dueForReminder,
                                          isPrivate: priv ?? known.isPrivate)
+                    } else {
+                        // Item (noch) nicht im Bestand (z.B. lokal): Gesamt-Resync statt stillem Nichtstun.
+                        state.resyncSnoozeNotifications()
                     }
                 case .create:
                     let created = try await state.createTopicReturning(

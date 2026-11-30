@@ -14,16 +14,21 @@ import SwiftUI
 // MARK: - Anfrage-Modell
 
 /// Eine offene Scope-Abfrage (Erledigen / Wieder oeffnen / Loeschen / Verknuepfung loesen).
+/// Traegt alles, was zur Ausfuehrung noetig ist (Ablage + Meeting), damit Listen- und Zeilen-Aktionen
+/// denselben Ausfuehrungspfad (`LinkItemExecutor`) nutzen.
 struct LinkScopeRequest: Identifiable, Equatable {
     enum Kind: Equatable { case done, reopen, delete, unlink }
 
     let id = UUID()
     let kind: Kind
-    let refType: LinkRefType
+    let ref: ItemRef
+    /// Meeting der Ablage (nur Themen noetig).
+    let meetingId: String?
     let title: String
     let linkInfo: LinkInfo?
-    /// Ablage-ID (fuer Listen-Aktionen, die mehrere Zeilen kennen; sonst leer).
-    var refId: String = ""
+
+    var refType: LinkRefType { ref.refType }
+    var refId: String { ref.refId }
 }
 
 /// Inhalt eines Scope-Dialogs (Stufe 1).
@@ -79,6 +84,21 @@ enum LinkUILogic {
         supportsLinking && !isReadOnly
     }
 
+    /// Erzeugt die Scope-Abfrage; `nil` = keine Abfrage noetig (Aktion direkt mit `here` ausfuehren).
+    /// `.unlink` liefert immer eine Anfrage (Bestaetigung).
+    static func scopeRequest(_ kind: LinkScopeRequest.Kind, ref: ItemRef, meetingId: String?, title: String,
+                             linkInfo: LinkInfo?, supportsLinking: Bool) -> LinkScopeRequest? {
+        let needs: Bool
+        switch kind {
+        case .done:   needs = completeNeedsScope(linkInfo, supportsLinking: supportsLinking)
+        case .reopen: needs = reopenNeedsScope(linkInfo, supportsLinking: supportsLinking)
+        case .delete: needs = deleteNeedsScope(linkInfo, supportsLinking: supportsLinking)
+        case .unlink: needs = true
+        }
+        guard needs else { return nil }
+        return LinkScopeRequest(kind: kind, ref: ref, meetingId: meetingId, title: title, linkInfo: linkInfo)
+    }
+
     // MARK: Dialoginhalte
 
     static func dialogContent(for r: LinkScopeRequest) -> LinkScopeDialogContent {
@@ -114,8 +134,8 @@ enum LinkUILogic {
         }
     }
 
-    /// Stufe 2 von "Ueberall loeschen" (nur dieser Pfad hat eine Zweitbestaetigung).
-    static let deleteFinalTitle = "Endgültig überall löschen?"
+    /// Stufe 2 von "Ueberall loeschen": Titel wie Web (`LinkLogic.deleteChoiceTitle`).
+    static func deleteFinalTitle(_ r: LinkScopeRequest) -> String { LinkLogic.deleteChoiceTitle(title: r.title) }
 
     static func deleteFinalMessage(_ r: LinkScopeRequest) -> String {
         LinkLogic.deleteEverywhereConfirmMessage(title: r.title, linkInfo: r.linkInfo)
@@ -129,7 +149,7 @@ enum LinkUILogic {
         guard n.linked else { return nil }
         switch scope {
         case .everywhere:
-            return "Gilt für: überall (\(n.placements.count) Stellen)"
+            return "Gilt für: überall (\(LinkLogic.activePlacementCount(linkInfo)) Stellen)"
         case .here:
             guard let cur = n.current else { return nil }
             return "Gilt für: nur „\(LinkLogic.placementLabel(cur))“"
@@ -143,18 +163,30 @@ enum LinkUILogic {
 
     // MARK: Toasts
 
-    static func unlinkSuccessToast(title: String) -> String {
-        "Verknüpfung gelöst. „\(title)“ ist hier jetzt eine eigene Kopie."
-    }
-
     static func linkSuccessToast(refType: LinkRefType, mode: LinkMode, targetTitle: String) -> String {
         switch mode {
-        case .linked: return "\(refType == .topic ? "Thema" : "ToDo") verlinkt: erscheint jetzt auch in „\(targetTitle)“"
-        case .copy:   return "Kopie in „\(targetTitle)“ angelegt"
+        case .linked: return LinkLogic.toastLinked(refType: refType, target: targetTitle)
+        case .copy:   return LinkLogic.toastCopied(target: targetTitle)
         }
     }
 
+    /// Momentum-Toast hat Vorrang: kam waehrend der Aktion ein Toast hinzu (Server lieferte `momentum`),
+    /// entfaellt der Link-Toast (Web und iOS gleich).
+    static func showsLinkToast(toastCountBefore: Int, toastCountAfter: Int) -> Bool {
+        toastCountAfter <= toastCountBefore
+    }
+
     // MARK: Verlinken-Sheet
+
+    // View-Literale als Konstanten (kein Text direkt in Views).
+    static func sheetIntro(title: String) -> String { "„\(title)“ an einer weiteren Stelle anzeigen." }
+    static let menuLink = "Verlinken …"
+    static var menuUnlink: String { LinkLogic.scopeButtonUnlink + " …" }
+    static let accessibilityActionLink = "Verlinken"
+    static let alsoInLabel = "Auch in:"
+    static func moreAccessibilityLabel(hiddenCount: Int) -> String { "\(hiddenCount) weitere Stellen anzeigen" }
+    static let accessibilityHintSelect = "Doppeltippen zum Auswählen"
+    static let closeLabel = "Schließen"
 
     static let sheetTargetHeader = "Wohin?"
     static let sheetModeHeader = "Wie soll es dort erscheinen?"
@@ -177,12 +209,8 @@ enum LinkUILogic {
         }
     }
 
-    /// Zweite, kleine Zeile bei "Kopie": Fälligkeit nur bei ToDo -> ToDo (UX S1).
-    static func copyDetails(sourceRefType: LinkRefType, target: LinkTarget?) -> String {
-        var taken = "Titel, Beschreibung, Topic-Zuweisungen und Ansprechpartner"
-        if sourceRefType == .todo, target == .todos { taken += ", Fälligkeit" }
-        return "Übernommen werden \(taken). Zwischenstände, Anhänge, Ergebnis und Schlafen-bis werden nicht kopiert."
-    }
+    /// Zweite, kleine Zeile bei "Kopie" (immer, F4/A-ARCH-6; bindende Textliste).
+    static let copyDetails = "Übernommen werden Titel, Beschreibung, Topic-Zuweisungen, Ansprechpartner und Fälligkeit. Zwischenstände, Anhänge, Ergebnis und Schlafen-bis werden nicht kopiert."
 
     /// Privat-Hinweis gdw. privates Item UND Ziel ist ein Meeting (UX S1 Punkt 4).
     static func needsPrivateConfirmation(isPrivate: Bool, target: LinkTarget?) -> Bool {
@@ -191,8 +219,7 @@ enum LinkUILogic {
     }
 
     static func privateNotice(refType: LinkRefType, targetTitle: String) -> String {
-        let word = refType == .topic ? "Thema" : "ToDo"
-        return "Dieses \(word) ist privat. Im Meeting „\(targetTitle)“ ist es dann ebenfalls sichtbar (z.B. im Export). Möchten Sie es trotzdem dort anzeigen?"
+        "Dieses \(LinkLogic.typeWord(refType)) ist privat. Im Meeting „\(targetTitle)“ ist es dann ebenfalls sichtbar (z. B. im Export). Möchten Sie es trotzdem dort anzeigen?"
     }
 
     /// Verlinken ist ausloesbar gdw. Ziel + Art gewaehlt, ggf. Privat bestaetigt, nicht beschaeftigt.
@@ -211,10 +238,6 @@ enum LinkUILogic {
     /// Legacy (alter Server ohne `supportsLinking`): Teilen-Sheet wie bisher.
     static func sheetTitle(refType: LinkRefType, supportsLinking: Bool) -> String {
         supportsLinking ? LinkLogic.linkDialogTitle(refType) : "Thema teilen"
-    }
-
-    static func sheetNavTitle(supportsLinking: Bool) -> String {
-        supportsLinking ? "Verlinken" : "Thema teilen"
     }
 
     static func sheetSubmitLabel(supportsLinking: Bool) -> String {
@@ -283,7 +306,7 @@ enum LinkUILogic {
 
     /// VoiceOver-Ansage nach Chip-Navigation (UX Story 5): "Thema geöffnet in Meeting B".
     static func navigationAnnouncement(refType: LinkRefType, label: String) -> String {
-        "\(refType == .topic ? "Thema" : "ToDo") geöffnet in \(label)"
+        "\(LinkLogic.typeWord(refType)) geöffnet in „\(label)“"
     }
 
     /// Dauer des Ziel-Highlights nach Navigation (UX S2: 2 s).
@@ -299,8 +322,37 @@ enum LinkUILogic {
         "linkMigrationNoticeDismissed.\(username ?? "")"
     }
 
-    static func shouldShowMigrationNotice(supportsLinking: Bool, loggedIn: Bool, dismissed: Bool) -> Bool {
-        supportsLinking && loggedIn && !dismissed
+    static func shouldShowMigrationNotice(supportsLinking: Bool, loggedIn: Bool, dismissed: Bool,
+                                          hasLinkedItem: Bool) -> Bool {
+        supportsLinking && loggedIn && !dismissed && hasLinkedItem
+    }
+
+    /// Gibt es mindestens ein verknuepftes Item (Themen oder ToDos)?
+    static func hasLinkedItem(meetings: [Meeting], todos: [TodoItem]) -> Bool {
+        meetings.contains { $0.topics.contains { LinkLogic.normalize($0.linkInfo).linked } }
+            || todos.contains { LinkLogic.normalize($0.linkInfo).linked }
+    }
+
+    // MARK: Themen-Detail: verknuepfte Items nur einmal
+
+    /// Gruppiert verknuepfte Themen ueber `linkInfo.id`; Repraesentant = erste NICHT archivierte Ablage
+    /// (sonst die erste). Nicht verknuepfte Themen bleiben unveraendert; Reihenfolge = erstes Vorkommen.
+    static func dedupeLinkedTopics(_ items: [(topic: Topic, meetingId: String)]) -> [(topic: Topic, meetingId: String)] {
+        var result: [(topic: Topic, meetingId: String)] = []
+        var indexByKey: [String: Int] = [:]
+        for item in items {
+            let n = LinkLogic.normalize(item.topic.linkInfo)
+            guard n.linked, let key = n.id else { result.append(item); continue }
+            if let i = indexByKey[key] {
+                let existingArchived = LinkLogic.normalize(result[i].topic.linkInfo).current?.archived ?? false
+                let newArchived = n.current?.archived ?? false
+                if existingArchived && !newArchived { result[i] = item }
+            } else {
+                indexByKey[key] = result.count
+                result.append(item)
+            }
+        }
+        return result
     }
 
     /// Archivansicht (readOnly): Hinweis ohne Aktionen (UX Story 10).
@@ -311,12 +363,116 @@ enum LinkUILogic {
     }
 }
 
+// MARK: - Ausfuehrung (EIN Pfad fuer Zeilen- und Listen-Aktionen)
+
+/// Fuehrt Link-Aktionen gegen `AppState` aus (`switch` ueber `refType`) und kennt EINE Fehlerpolitik:
+/// bei veraltetem Zustand (K1) neu laden, Nutzertext ueber `LinkUILogic.errorMessage`.
+@MainActor
+enum LinkItemExecutor {
+
+    /// Gemeinsame Fehlerbehandlung aller Link-Aktionen (inkl. Verlinken-Sheet).
+    static func handle(_ error: Error, action: LinkAction, targetName: String? = nil,
+                       state: AppState, onError: (String) -> Void) {
+        if LinkUILogic.shouldReload(error) { Task { await state.refreshAll(showSpinner: false) } }
+        onError(LinkUILogic.errorMessage(error, action: action, targetName: targetName))
+    }
+
+    /// Wiederoeffnen/Loeschen mit Scope.
+    static func run(_ r: LinkScopeRequest, scope: LinkScope, state: AppState, onError: @escaping (String) -> Void) {
+        switch r.kind {
+        case .reopen:
+            Task {
+                do {
+                    switch r.refType {
+                    case .topic:
+                        guard let m = r.meetingId else { return }
+                        try await state.reopenTopic(meetingId: m, id: r.refId, scope: scope)
+                    case .todo:
+                        try await state.reopenTodo(id: r.refId, scope: scope)
+                    }
+                } catch { handle(error, action: .reopen, state: state, onError: onError) }
+            }
+        case .delete:
+            Task {
+                do {
+                    switch r.refType {
+                    case .topic:
+                        guard let m = r.meetingId else { return }
+                        try await state.deleteTopic(meetingId: m, id: r.refId, scope: scope)
+                    case .todo:
+                        try await state.deleteTodo(id: r.refId, scope: scope)
+                    }
+                    if state.supportsLinking,
+                       let toast = LinkLogic.deleteToast(scope: scope, title: r.title, linkInfo: r.linkInfo) {
+                        state.showToast(toast)
+                    }
+                } catch { handle(error, action: .delete, state: state, onError: onError) }
+            }
+        case .done, .unlink:
+            break   // Erledigen oeffnet das Ergebnis-Sheet (Aufrufer), Loesen siehe `unlink`
+        }
+    }
+
+    static func unlink(_ r: LinkScopeRequest, state: AppState, onError: @escaping (String) -> Void) {
+        let title = r.title
+        Task {
+            do {
+                try await state.unlinkItem(r.ref)
+                state.showToast(LinkLogic.toastUnlinked(title: title))
+            } catch { handle(error, action: .unlink, state: state, onError: onError) }
+        }
+    }
+}
+
+/// Aktionen EINER Zeile (Thema/ToDo): buendelt Kontext und Abfrage-Binding, damit Zeilen-Views nur
+/// `requestComplete/Reopen/Delete/Unlink` aufrufen.
+@MainActor
+struct LinkItemActions {
+    let state: AppState
+    let ref: ItemRef
+    let meetingId: String?
+    let title: String
+    /// Rohes `linkInfo` des Items (die Capability-Pruefung passiert in `LinkUILogic`).
+    let linkInfo: LinkInfo?
+    let scopeRequest: Binding<LinkScopeRequest?>
+    let onError: (String) -> Void
+
+    private func request(_ kind: LinkScopeRequest.Kind) -> LinkScopeRequest? {
+        LinkUILogic.scopeRequest(kind, ref: ref, meetingId: meetingId, title: title, linkInfo: linkInfo,
+                                 supportsLinking: state.supportsLinking)
+    }
+
+    private func plain(_ kind: LinkScopeRequest.Kind) -> LinkScopeRequest {
+        LinkScopeRequest(kind: kind, ref: ref, meetingId: meetingId, title: title, linkInfo: linkInfo)
+    }
+
+    /// Erledigen: bei Abfrage-Bedarf Dialog, sonst `direct` (oeffnet das Ergebnis-Sheet mit `here`).
+    func requestComplete(direct: () -> Void) {
+        if let r = request(.done) { scopeRequest.wrappedValue = r } else { direct() }
+    }
+
+    func requestReopen() {
+        if let r = request(.reopen) { scopeRequest.wrappedValue = r }
+        else { LinkItemExecutor.run(plain(.reopen), scope: .here, state: state, onError: onError) }
+    }
+
+    /// Loeschen eines SERVER-Items: bei verknuepftem Item Dialog, sonst direkt.
+    func requestDelete() {
+        if let r = request(.delete) { scopeRequest.wrappedValue = r }
+        else { LinkItemExecutor.run(plain(.delete), scope: .here, state: state, onError: onError) }
+    }
+
+    func requestUnlink() {
+        scopeRequest.wrappedValue = plain(.unlink)
+    }
+}
+
 // MARK: - ViewModifier
 
 private struct LinkScopeDialogsModifier: ViewModifier {
     @Binding var request: LinkScopeRequest?
     let onScope: (LinkScopeRequest, LinkScope) -> Void
-    let onUnlink: (LinkScopeRequest) -> Void
+    let onUnlink: ((LinkScopeRequest) -> Void)?
     @State private var finalDelete: LinkScopeRequest?
 
     func body(content: Content) -> some View {
@@ -331,7 +487,7 @@ private struct LinkScopeDialogsModifier: ViewModifier {
                 // Standardfokus nicht-destruktiv: Hier-Variante zuerst, Ueberall-/Loeschen-Variante
                 // danach, destruktive Rolle nur beim Loeschen. Abbrechen = Cancel-Rolle.
                 if r.kind == .unlink {
-                    Button(c.everywhereLabel) { onUnlink(r) }
+                    if let onUnlink { Button(c.everywhereLabel) { onUnlink(r) } }
                 } else {
                     if let here = c.hereLabel {
                         Button(here) { onScope(r, .here) }
@@ -350,7 +506,7 @@ private struct LinkScopeDialogsModifier: ViewModifier {
                 Text(LinkUILogic.dialogContent(for: r).message)
             }
             .confirmationDialog(
-                LinkUILogic.deleteFinalTitle,
+                finalDelete.map { LinkUILogic.deleteFinalTitle($0) } ?? "",
                 isPresented: Binding(get: { finalDelete != nil }, set: { if !$0 { finalDelete = nil } }),
                 titleVisibility: .visible,
                 presenting: finalDelete
@@ -363,14 +519,30 @@ private struct LinkScopeDialogsModifier: ViewModifier {
     }
 }
 
+private struct LinkItemDialogsModifier: ViewModifier {
+    @Binding var request: LinkScopeRequest?
+    let onComplete: (LinkScope) -> Void
+    let onError: (String) -> Void
+    @EnvironmentObject private var state: AppState
+
+    func body(content: Content) -> some View {
+        content.modifier(LinkScopeDialogsModifier(
+            request: $request,
+            onScope: { r, scope in
+                if r.kind == .done { onComplete(scope) }
+                else { LinkItemExecutor.run(r, scope: scope, state: state, onError: onError) }
+            },
+            onUnlink: { r in LinkItemExecutor.unlink(r, state: state, onError: onError) }))
+    }
+}
+
 extension View {
-    /// Scope-Abfragen fuer verknuepfte Items (Erledigen/Oeffnen/Loeschen/Loesen). Der Aufrufer
-    /// setzt `request` nur, wenn `LinkUILogic.*NeedsScope` wahr ist (sonst direkt ausfuehren).
-    /// Offline-Gating bleibt an den ausloesenden Buttons (`.offlineGated`) - die Dialoge
-    /// werden offline gar nicht erst geoeffnet.
-    func linkScopeDialogs(request: Binding<LinkScopeRequest?>,
-                          onScope: @escaping (LinkScopeRequest, LinkScope) -> Void,
-                          onUnlink: @escaping (LinkScopeRequest) -> Void) -> some View {
-        modifier(LinkScopeDialogsModifier(request: request, onScope: onScope, onUnlink: onUnlink))
+    /// Scope-Abfragen fuer verknuepfte Items (Erledigen/Oeffnen/Loeschen/Loesen) samt Ausfuehrung.
+    /// Aufrufer setzen `request` ueber `LinkItemActions`. Offline-Gating bleibt an den ausloesenden
+    /// Buttons (`.offlineGated`) - die Dialoge werden offline gar nicht erst geoeffnet.
+    func linkItemDialogs(request: Binding<LinkScopeRequest?>,
+                         onComplete: @escaping (LinkScope) -> Void = { _ in },
+                         onError: @escaping (String) -> Void) -> some View {
+        modifier(LinkItemDialogsModifier(request: request, onComplete: onComplete, onError: onError))
     }
 }

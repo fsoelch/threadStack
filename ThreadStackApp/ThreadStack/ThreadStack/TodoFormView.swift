@@ -403,22 +403,6 @@ struct TodoFormView: View {
         )
     }
 
-    private static func parseDate(_ s: String) -> Date? {
-        let f = DateFormatter()
-        f.locale = Locale(identifier: "en_US_POSIX")
-        f.calendar = Calendar(identifier: .gregorian)
-        f.dateFormat = "yyyy-MM-dd"
-        return f.date(from: String(s.prefix(10)))
-    }
-
-    private static func formatDate(_ d: Date) -> String {
-        let f = DateFormatter()
-        f.locale = Locale(identifier: "en_US_POSIX")
-        f.calendar = Calendar(identifier: .gregorian)
-        f.dateFormat = "yyyy-MM-dd"
-        return f.string(from: d)
-    }
-
     /// Liefert die zu speichernde Beschreibung als HTML. Im Anlegen-Modus
     /// wird sie aus dem inline eingebetteten Editor gelesen (`description`
     /// wird dort nie befüllt, da kein Sheet dafür existiert); im
@@ -430,22 +414,16 @@ struct TodoFormView: View {
         return (try? await createDescriptionController.content()) ?? ""
     }
 
-    /// Erinnerung ueber die gemeinsame Quelle (`AppState.reminderCandidate`): plant genau einen
-    /// Kandidaten bzw. storniert, wenn keine Erinnerung (mehr) besteht. Dedupe verknuepfter Items
-    /// laeuft ueber `LinkLogic.notificationKey` im Kandidaten.
+    /// Erinnerung mit den Formularwerten ueber die gemeinsame Quelle (`AppState.rescheduleReminder`).
     private func scheduleReminder(base: TodoItem, title: String, snooze: String?, due: String?, isPrivate: Bool) {
         var item = base
         item.title = title; item.snoozedUntil = snooze; item.dueDate = due; item.isPrivate = isPrivate
-        if let c = AppState.reminderCandidate(todo: item) {
-            NotificationScheduler.shared.schedule(c)
-        } else {
-            NotificationScheduler.shared.cancel(id: "todo-\(base.id)")
-        }
+        state.rescheduleReminder(todo: item)
     }
 
     private func save() {
         loading = true
-        let snooze: String? = hasSnooze ? Self.formatDate(snoozeDate) : nil
+        let snooze: String? = hasSnooze ? DateOnlyFormat.format(snoozeDate) : nil
         let due:    String? = duePrivate.dueString
         let isPrivate = duePrivate.isPrivate
         let formTitle = title
@@ -475,6 +453,9 @@ struct TodoFormView: View {
                     savedId = existingId
                     if let known = state.todos.first(where: { $0.id == existingId }) {
                         scheduleReminder(base: known, title: formTitle, snooze: snooze, due: due, isPrivate: isPrivate)
+                    } else {
+                        // Item (noch) nicht im Bestand (z.B. lokal): Gesamt-Resync statt stillem Nichtstun.
+                        state.resyncSnoozeNotifications()
                     }
                 case .create:
                     let created = try await state.createTodoReturning(title: title, description: descriptionHTML,

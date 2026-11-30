@@ -15,15 +15,8 @@ struct ContentView: View {
     // "Aenderungen ansehen" aus der Logout-Warnung.
     @State private var logoutRequested = false
     @State private var showPendingChanges = false
-    // Verlinkungskonzept: Ziel-Highlight nach "Auch in"-Navigation (Chips setzen die Ref-ID).
-    @StateObject private var linkHighlight = LinkHighlightStore()
 
     var body: some View {
-        platformBody
-            .environmentObject(linkHighlight)
-    }
-
-    @ViewBuilder private var platformBody: some View {
         #if os(macOS)
         ZStack(alignment: .bottomTrailing) {
             macContent

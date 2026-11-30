@@ -68,7 +68,7 @@ struct LinkedPlacementsHintView: View {
                 HStack(alignment: .firstTextBaseline, spacing: 6) {
                     Image(systemName: "link").scaledFont(.caption2).foregroundStyle(DS.accent)
                         .accessibilityHidden(true)
-                    Text("Auch in:").scaledFont(.caption2).foregroundStyle(.secondary)
+                    Text(LinkUILogic.alsoInLabel).scaledFont(.caption2).foregroundStyle(.secondary)
                         .accessibilityHidden(true)
                     LinkChipFlowLayout {
                         ForEach(Array(parts.visible.enumerated()), id: \.offset) { _, e in chip(e) }
@@ -84,7 +84,7 @@ struct LinkedPlacementsHintView: View {
                     MeetingDetailView(meetingId: target.id, isReadOnly: true)
                         .toolbar {
                             ToolbarItem(placement: .cancellationAction) {
-                                Button("Schließen") { archiveTarget = nil }
+                                Button(LinkUILogic.closeLabel) { archiveTarget = nil }
                             }
                         }
                 }
@@ -118,26 +118,19 @@ struct LinkedPlacementsHintView: View {
             }
             Text(LinkUILogic.chipText(e))
         }
-        .scaledFont(.caption2).fontWeight(.medium)
-        .padding(.horizontal, 7).padding(.vertical, 3)
+        .capsuleBadge(background: DS.accent.opacity(0.10), foreground: DS.accent, horizontal: 7, vertical: 3)
         .frame(minHeight: 22)
-        .background(DS.accent.opacity(0.10))
-        .foregroundStyle(DS.accent)
-        .clipShape(Capsule())
         .contentShape(Capsule())
     }
 
     private func moreButton(_ hidden: Int) -> some View {
         Button { expanded = true } label: {
             Text(LinkUILogic.moreButtonLabel(hiddenCount: hidden))
-                .scaledFont(.caption2).fontWeight(.medium)
-                .padding(.horizontal, 7).padding(.vertical, 3)
-                .background(Color.secondary.opacity(0.12))
-                .foregroundStyle(.secondary)
-                .clipShape(Capsule())
+                .capsuleBadge(background: Color.secondary.opacity(0.12), foreground: .secondary,
+                              horizontal: 7, vertical: 3)
         }
         .buttonStyle(.plain)
-        .accessibilityLabel("\(hidden) weitere Stellen anzeigen")
+        .accessibilityLabel(LinkUILogic.moreAccessibilityLabel(hiddenCount: hidden))
     }
 
     /// 2-s-Highlight des Ziel-Items + VoiceOver-Ansage (UX Story 5).
@@ -167,11 +160,7 @@ struct OnlyHereDoneBadge: View {
     var body: some View {
         if LinkLogic.onlyHereDone(linkInfo) {
             Label(LinkUILogic.onlyHereDoneBadgeText, systemImage: "checkmark")
-                .scaledFont(.caption2).fontWeight(.medium)
-                .padding(.horizontal, 6).padding(.vertical, 2)
-                .background(DS.green.opacity(0.12))
-                .foregroundStyle(DS.green)
-                .clipShape(Capsule())
+                .capsuleBadge(background: DS.green.opacity(0.12), foreground: DS.green)
         }
     }
 }
@@ -217,21 +206,27 @@ extension View {
 /// Einmal-Hinweis nach der Migration (UX S8): schliessbar, nicht modal, Flag je Benutzer.
 struct LinkMigrationNoticeView: View {
     @EnvironmentObject private var state: AppState
-    @State private var dismissedTick = 0
+    // Bis das Flag geladen ist, bleibt der Hinweis verborgen (kein Aufblitzen).
+    @State private var dismissed = true
 
     private var key: String { LinkUILogic.migrationNoticeKey(username: state.currentUser?.username) }
 
     var body: some View {
-        let dismissed = UserDefaults.standard.bool(forKey: key)
+        content.task(id: key) { dismissed = UserDefaults.standard.bool(forKey: key) }
+    }
+
+    @ViewBuilder private var content: some View {
         if LinkUILogic.shouldShowMigrationNotice(supportsLinking: state.supportsLinking,
-                                                 loggedIn: state.currentUser != nil, dismissed: dismissed) {
+                                                 loggedIn: state.currentUser != nil, dismissed: dismissed,
+                                                 hasLinkedItem: LinkUILogic.hasLinkedItem(meetings: state.meetings,
+                                                                                          todos: state.todos)) {
             HStack(alignment: .top, spacing: 8) {
                 Image(systemName: "link").foregroundStyle(DS.accent).accessibilityHidden(true)
                 Text(LinkUILogic.migrationNoticeText).font(.footnote)
                 Spacer(minLength: 4)
                 Button {
                     UserDefaults.standard.set(true, forKey: key)
-                    dismissedTick += 1
+                    dismissed = true
                 } label: {
                     Image(systemName: "xmark").font(.footnote)
                         .frame(minWidth: 44, minHeight: 44)
@@ -243,5 +238,17 @@ struct LinkMigrationNoticeView: View {
             .background(DS.accent.opacity(0.10))
             .accessibilityElement(children: .contain)
         }
+    }
+}
+
+extension View {
+    /// Gemeinsamer Kapsel-Badge-Stil der Verlinkungs-Badges ("Auch in", "Nur hier erledigt", Faelligkeit).
+    func capsuleBadge(background: Color, foreground: Color,
+                      horizontal: CGFloat = 6, vertical: CGFloat = 2) -> some View {
+        self.scaledFont(.caption2).fontWeight(.medium)
+            .padding(.horizontal, horizontal).padding(.vertical, vertical)
+            .background(background)
+            .foregroundStyle(foreground)
+            .clipShape(Capsule())
     }
 }

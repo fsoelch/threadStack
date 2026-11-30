@@ -226,6 +226,14 @@ enum LinkLogic {
         return LinkDeleteFacts(count: n.placements.count, archivedCount: n.placements.filter { $0.archived }.count)
     }
 
+    /// Anzahl der NICHT archivierten Stellen eines verknuepften Items (Kontextzeile "Gilt fuer:
+    /// ueberall (N Stellen)" - wie Web zaehlt "ueberall" nur aktive Stellen); 0 wenn nicht verknuepft.
+    static func activePlacementCount(_ linkInfo: LinkInfo?) -> Int {
+        let n = normalize(linkInfo)
+        guard n.linked else { return 0 }
+        return n.placements.filter { !$0.archived }.count
+    }
+
     /// K6: Badge "Nur hier erledigt" gdw. verknuepft, aktuelle Ablage erledigt und Item nicht insgesamt erledigt.
     static func onlyHereDone(_ linkInfo: LinkInfo?) -> Bool {
         let n = normalize(linkInfo)
@@ -343,4 +351,51 @@ enum LinkLogic {
     static let scopeButtonDeleteEverywhereFinal = "Endgültig überall löschen"
     static let scopeButtonUnlink = "Verknüpfung lösen"
     static let cancelButton = "Abbrechen"
+
+    // MARK: Toasts (bindende Textliste ERWEITERUNG, identisch zu Web)
+
+    static func typeWord(_ refType: LinkRefType) -> String { refType == .topic ? "Thema" : "ToDo" }
+
+    static func toastLinked(refType: LinkRefType, target: String) -> String {
+        "\(typeWord(refType)) verlinkt: erscheint jetzt auch in „\(target)“."
+    }
+
+    static func toastCopied(target: String) -> String { "Kopie in „\(target)“ angelegt." }
+
+    static let toastDoneEverywhere = "Überall erledigt."
+    static let toastDoneHereLast = "Erledigt. Damit ist das Item an allen Stellen erledigt."
+
+    static func toastDoneHere(current: String, openNames: String) -> String {
+        "In „\(current)“ erledigt. Weiterhin offen in: \(openNames)."
+    }
+
+    static func toastDeleteHere(current: String, remainingNames: String) -> String {
+        "Aus „\(current)“ entfernt. Weiterhin vorhanden in: \(remainingNames)."
+    }
+
+    static func toastDeleteEverywhere(title: String) -> String { "„\(title)“ wurde an allen Stellen gelöscht." }
+
+    static func toastUnlinked(title: String) -> String {
+        "Verknüpfung gelöst. „\(title)“ ist hier jetzt eine eigene Kopie."
+    }
+
+    /// Toast nach "Erledigen" eines VERKNUEPFTEN Items (`linkInfo` = Zustand VOR der Aktion);
+    /// `nil` bei nicht verknuepftem Item. "Offen" = andere nicht archivierte, offene Stellen.
+    static func doneToast(scope: LinkScope, linkInfo: LinkInfo?) -> String? {
+        let n = normalize(linkInfo)
+        guard n.linked, let cur = n.current else { return nil }
+        if scope == .everywhere { return toastDoneEverywhere }
+        let open = n.others.filter { !$0.archived && !$0.done }
+        if open.isEmpty { return toastDoneHereLast }
+        return toastDoneHere(current: placementLabel(cur), openNames: open.map { placementLabel($0) }.joined(separator: ", "))
+    }
+
+    /// Toast nach Loeschen eines VERKNUEPFTEN Items (Zustand VOR der Aktion); `nil` bei eigenstaendigem Item.
+    static func deleteToast(scope: LinkScope, title: String, linkInfo: LinkInfo?) -> String? {
+        let n = normalize(linkInfo)
+        guard n.linked, let cur = n.current else { return nil }
+        if scope == .everywhere { return toastDeleteEverywhere(title: title) }
+        return toastDeleteHere(current: placementLabel(cur),
+                               remainingNames: n.others.map { placementLabel($0) }.joined(separator: ", "))
+    }
 }
