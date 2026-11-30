@@ -796,16 +796,22 @@ function insertConvertedRow(kind, id, ownerId, t, sortOrder) {
     new Date().toISOString(), t.updated_at || '', t.item_id ? '' : (t.completed_at || ''));
 }
 
-// Momentum-Hook fuer Item-Ebene (nach Commit, best effort): setzt/leert
-// completed_at am Anker, ohne Meilenstein/Toast.
-function syncCompletionQuiet(anchorRef, done, nowDate) {
-  try { momentum.syncItemCompletion(db, { anchorRef, done: !!done, now: nowDate || new Date() }); }
+// Momentum-Hook fuer Item-Ebene: setzt/leert completed_at am Anker, ohne
+// Meilenstein/Toast. `now` darf Date oder ISO-String sein. Sync-Zeitpunkt:
+// Routen (PUT/DELETE, Meeting-Delete) rufen ihn NACH dem Commit; die Archiv-
+// Pfade (Archivieren/Purge/Wiederherstellen) rufen ihn INNERHALB der Transaktion
+// des Archiv-Routers (dann ueber dieselbe DB-Instanz `d`). Best effort: Fehler
+// werden nur geloggt.
+function syncCompletionQuiet(anchorRef, done, now, d = db) {
+  try { momentum.syncItemCompletion(d, { anchorRef, done: !!done, now: now || new Date() }); }
   catch (e) { console.error('[momentum] item completion sync failed:', e.message || e); }
 }
 
 // Zustandsbasierter Abgleich fuer alle verknuepften Items mit einer Ablage in
 // diesem Meeting (nach Archivieren/Wiederherstellen): completed_at am Anker
 // gesetzt <=> Item insgesamt erledigt. Nur bei Abweichung wird geschrieben.
+// Lesen in Batches (Ablagen je Nutzer, Anker + completed_at in EINER Query),
+// unabhaengig von der Anzahl der Items; alles ueber die uebergebene DB `d`.
 function syncMeetingItemCompletion(d, meetingId) {
   const nowDate = new Date();
   const rows = d.prepare(
@@ -813,17 +819,30 @@ function syncMeetingItemCompletion(d, meetingId) {
        FROM topics t JOIN meetings m ON m.id = t.meeting_id
       WHERE t.meeting_id = ? AND t.item_id IS NOT NULL`
   ).all(meetingId);
-  for (const it of rows) {
-    const pl = links.placementsOf(d, it.user_id, it.item_id);
-    if (!pl.length) continue;
-    const done = links.itemDoneOf(pl);
-    const item = d.prepare('SELECT anchor_ref_type, anchor_ref_id FROM items WHERE id = ?').get(it.item_id);
-    if (!item) continue;
-    const anchorRef = { refType: item.anchor_ref_type, refId: item.anchor_ref_id };
-    const table = anchorRef.refType === 'topic' ? 'topics' : 'todos'; // Allowlist
-    const cur = d.prepare(`SELECT completed_at AS c FROM ${table} WHERE id = ?`).get(anchorRef.refId);
-    if (!cur) continue;
-    if (done !== !!cur.c) syncCompletionQuiet(anchorRef, done, nowDate);
+  const byUser = new Map();
+  for (const r of rows) {
+    if (!byUser.has(r.user_id)) byUser.set(r.user_id, []);
+    byUser.get(r.user_id).push(r.item_id);
+  }
+  for (const [userId, itemIds] of byUser) {
+    const placementsByItem = links.placementsOfMany(d, userId, itemIds);
+    const anchors = d.prepare(
+      `SELECT i.id AS id, i.anchor_ref_type AS type, i.anchor_ref_id AS ref_id,
+              COALESCE(tp.completed_at, td.completed_at, '') AS completed_at,
+              (tp.id IS NOT NULL OR td.id IS NOT NULL) AS anchor_exists
+         FROM items i
+         LEFT JOIN topics tp ON i.anchor_ref_type = 'topic' AND tp.id = i.anchor_ref_id
+         LEFT JOIN todos  td ON i.anchor_ref_type = 'todo'  AND td.id = i.anchor_ref_id
+        WHERE i.id IN (${itemIds.map(() => '?').join(',')})`
+    ).all(...itemIds);
+    for (const a of anchors) {
+      const pl = placementsByItem.get(a.id);
+      if (!pl || !pl.length || !a.anchor_exists) continue;
+      const done = links.itemDoneOf(pl);
+      if (done !== !!a.completed_at) {
+        syncCompletionQuiet({ refType: a.type, refId: a.ref_id }, done, nowDate, d);
+      }
+    }
   }
 }
 
@@ -2603,9 +2622,7 @@ const MAX_FILE_SIZE     = 50 * 1024 * 1024; // 50 MB
 
 // Verlinkungskonzept: Anhaenge haengen am ANKER des Items; Ownership/Archiv-
 // Guard gelten fuer den angefragten Ref (knowledge_page bleibt unveraendert).
-function attachmentRef(refType, refId) {
-  return canon(refType, refId);
-}
+const attachmentRef = canon;
 
 function checkAttachmentOwnership(refType, refId, uid) {
   if (refType === 'todo') {
@@ -2900,7 +2917,7 @@ app.use(A, links.createLinksRouter({
   clientIdem,
   childOps,
   serializeRows: serializeRefs,
-  onItemCompletionChanged: ({ anchorRef, done, nowIso }) => syncCompletionQuiet(anchorRef, done, new Date(nowIso)),
+  onItemCompletionChanged: ({ anchorRef, done, nowIso }) => syncCompletionQuiet(anchorRef, done, nowIso),
   now: () => new Date(),
 }));
 
