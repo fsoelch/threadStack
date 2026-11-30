@@ -182,3 +182,20 @@ test('Router regenerate: werfendes canonicalRef -> 500, nichts eingeplant', asyn
   assert.equal(r.status, 500);
   assert.equal(enqueued.length, 0);
 });
+
+test('GET /summaries: kaputter canonicalRefs-Eintrag -> 500; fehlender Eintrag = Identitaet; makeCanonBatch/dataRefOf', async () => {
+  const db = mkDb();
+  const broken = mkApp(db, { canonicalRefs: () => new Map([['topic:tp1', { refType: 'evil', refId: 'x' }]]) });
+  const r = await request(broken.app).get('/api/summaries?refs=topic:tp1');
+  assert.equal(r.status, 500);
+  const missing = mkApp(db, { canonicalRefs: () => new Map() });
+  assert.equal((await request(missing.app).get('/api/summaries?refs=topic:tp1')).status, 200);
+  const { makeCanonBatch, dataRefOf } = require('../lib/links/canon');
+  const items = [{ refType: 'topic', refId: 'a' }];
+  assert.equal(makeCanonBatch()(items), items);
+  assert.deepEqual(makeCanonBatch(() => new Map())(items), items);
+  assert.deepEqual(makeCanonBatch(() => new Map([['topic:a', { refType: 'todo', refId: 'b' }]]))(items),
+    [{ refType: 'topic', refId: 'a', dataRefType: 'todo', dataRefId: 'b' }]);
+  assert.throws(() => makeCanonBatch(() => null)(items));
+  assert.deepEqual(dataRefOf({ refType: 'topic', refId: 'a', dataRefType: 'contact', dataRefId: 'z' }), { refType: 'topic', refId: 'a' });
+});
