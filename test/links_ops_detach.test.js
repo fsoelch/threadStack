@@ -148,7 +148,7 @@ test('replacePlacementRow: neue Zeile uebernimmt Item, gemeinsame Daten werden v
   const { db, childOps } = linked3();
   prog(db, 'p1', 'topic', 't1');
   db.prepare("INSERT INTO attachments(id,user_id,ref_type,ref_id,filename,stored_as,created_at) VALUES ('at','u1','topic','t1','f','s.bin','t')").run();
-  // Umwandlung t1 (Anker) -> neues Todo? d1 existiert -> verwende t2 (Nicht-Anker) und neue Zeile in m... Test fuer Anker:
+  // Anker t1 wird durch das neue Thema tn in m3 ersetzt (d1 belegt bereits den todos-Ort).
   h.meeting(db, 'm3', 'u1', 2);
   db.prepare("INSERT INTO topics(id,meeting_id,title,description,created_at) VALUES ('tn','m3','T','D','t')").run();
   ops.replacePlacementRow(db, { oldRef: T('t1'), newRef: T('tn'), childOps });
@@ -175,6 +175,44 @@ test('replacePlacementRow: Nicht-Anker mit verirrten Daten -> an Anker; eigensta
   db.prepare("INSERT INTO topics(id,meeting_id,title,description,created_at) VALUES ('tn2','m3','T','D','t')").run();
   ops.replacePlacementRow(db, { oldRef: D('solo'), newRef: T('tn2'), childOps });
   assert.equal(db.prepare("SELECT item_id i FROM topics WHERE id='tn2'").get().i, null);
+});
+
+// Echte Verschiebe-Faelle (Schnittstelle 6): INSERT neu -> replacePlacementRow -> Retargets -> DELETE alt
+test('Thema(Anker) -> ToDo: Kind-Daten am neuen Anker, I3 gewahrt, Item bleibt verknuepft', () => {
+  const db = h.mkDb();
+  h.meeting(db, 'm1'); h.meeting(db, 'm2', 'u1', 1);
+  h.item(db, 'i1', 'u1', 'topic', 't1');
+  h.topic(db, 't1', 'm1', { item: 'i1' }); h.topic(db, 't2', 'm2', { item: 'i1' });
+  const childOps = h.mkChildOps();
+  prog(db, 'p1', 'topic', 't1');
+  db.prepare("INSERT INTO attachments(id,user_id,ref_type,ref_id,filename,stored_as,created_at) VALUES ('at','u1','topic','t1','f','s.bin','t')").run();
+  db.prepare("INSERT INTO todos(id,user_id,title,description,created_at) VALUES ('dn','u1','T','','t')").run();
+  ops.replacePlacementRow(db, { oldRef: T('t1'), newRef: D('dn'), childOps });
+  db.prepare("DELETE FROM topics WHERE id='t1'").run();
+  const it = db.prepare("SELECT * FROM items WHERE id='i1'").get();
+  assert.deepEqual([it.anchor_ref_type, it.anchor_ref_id], ['topic', 't2']);
+  assert.equal(h.count(db, "SELECT COUNT(*) c FROM progress_entries WHERE ref_type='topic' AND ref_id='t2'"), 1);
+  assert.equal(h.count(db, "SELECT COUNT(*) c FROM attachments WHERE ref_type='topic' AND ref_id='t2'"), 1);
+  assert.equal(db.prepare("SELECT item_id i FROM todos WHERE id='dn'").get().i, 'i1');
+  assert.equal(h.count(db, "SELECT COUNT(*) c FROM todos WHERE item_id='i1'"), 1); // I3
+  assert.equal(h.count(db, "SELECT COUNT(*) c FROM topics WHERE item_id='i1'"), 1);
+});
+
+test('ToDo(Anker) -> Thema: Kind-Daten am neuen Anker, Item bleibt verknuepft', () => {
+  const db = h.mkDb();
+  h.meeting(db, 'm1'); h.meeting(db, 'm2', 'u1', 1);
+  h.item(db, 'i1', 'u1', 'todo', 'd1');
+  h.todo(db, 'd1', 'u1', { item: 'i1' }); h.topic(db, 't2', 'm2', { item: 'i1' });
+  const childOps = h.mkChildOps();
+  prog(db, 'p1', 'todo', 'd1');
+  db.prepare("INSERT INTO topics(id,meeting_id,title,description,created_at) VALUES ('tn','m1','T','','t')").run();
+  ops.replacePlacementRow(db, { oldRef: D('d1'), newRef: T('tn'), childOps });
+  db.prepare("DELETE FROM todos WHERE id='d1'").run();
+  const it = db.prepare("SELECT * FROM items WHERE id='i1'").get();
+  assert.deepEqual([it.anchor_ref_type, it.anchor_ref_id], ['topic', 't2']);
+  assert.equal(h.count(db, "SELECT COUNT(*) c FROM progress_entries WHERE ref_type='topic' AND ref_id='t2'"), 1);
+  assert.equal(h.count(db, "SELECT COUNT(*) c FROM todos WHERE item_id='i1'"), 0);
+  assert.equal(h.count(db, "SELECT COUNT(*) c FROM topics WHERE item_id='i1'"), 2);
 });
 
 test('replacePlacementRow: ungueltige Refs werfen', () => {

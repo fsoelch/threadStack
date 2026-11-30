@@ -166,6 +166,15 @@ test('Pruefreihenfolge: INVALID_INPUT vor TARGET_NOT_FOUND vor SAME_LOCATION', (
   assert.equal(create(db, childOps, { source: T('t1'), mode: 'copy', target: { type: 'meeting', meetingId: 'm1' } }).code, 'SAME_LOCATION');
 });
 
+test('confirmPrivate:null ist ungueltig (INVALID_INPUT), einheitlich mit der Route', () => {
+  const { db, childOps } = setup();
+  h.topic(db, 't1', 'm1');
+  const r = create(db, childOps, { source: T('t1'), mode: 'linked', target: { type: 'todos' }, confirmPrivate: null });
+  assert.equal(r.code, 'INVALID_INPUT');
+  assert.equal(ops.parseCreateInput({ mode: 'copy', target: { type: 'todos' }, confirmPrivate: null }).ok, false);
+  assert.equal(ops.parseCreateInput({ mode: 'copy', target: { type: 'todos', extra: 1 } }).ok, true);
+});
+
 test('Atomaritaet: Fehler in childOps.copyForCopy rollt alles zurueck', () => {
   const { db } = setup();
   h.topic(db, 't1', 'm1');

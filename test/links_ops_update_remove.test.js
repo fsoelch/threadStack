@@ -95,6 +95,20 @@ test('applyUpdate legacyIsTodo: verlinkt nach Meine ToDos, idempotent', () => {
   assert.equal(h.count(db, 'SELECT COUNT(*) c FROM todos'), 1);
 });
 
+test('applyUpdate: Fachfehler NACH Schreibvorgang rollt alles zurueck und wird als Fehlerobjekt geliefert', () => {
+  const db = h.mkDb();
+  h.meeting(db, 'm1'); h.topic(db, 't1', 'm1', { title: 'Alt' });
+  const childOps = h.mkChildOps();
+  const orig = ops._impl.createPlacement;
+  ops._impl.createPlacement = () => ({ ok: false, status: 409, code: 'PRIVATE_CONFIRM_REQUIRED', message: 'x' });
+  try {
+    const r = upd(db, childOps, { ref: T('t1'), shared: { title: 'Neu' }, state: { done: true }, legacyIsTodo: true });
+    assert.equal(r.ok, false); assert.equal(r.code, 'PRIVATE_CONFIRM_REQUIRED');
+  } finally { ops._impl.createPlacement = orig; }
+  const row = db.prepare("SELECT title, done FROM topics WHERE id='t1'").get();
+  assert.deepEqual([row.title, row.done], ['Alt', 0]);
+});
+
 // ---- removePlacement ----------------------------------------------------
 
 test('removePlacement here (Nicht-Anker): Kind-Daten bleiben, Item bleibt bei >= 2 Ablagen', () => {

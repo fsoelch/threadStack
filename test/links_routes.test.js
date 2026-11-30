@@ -139,7 +139,8 @@ test('INVALID_INPUT: Formfehler (kein Body, confirmPrivate String, target ohne m
   const { app, db } = mkApp();
   h.topic(db, 't1', 'm1');
   for (const b of [undefined, {}, { mode: 'copy' }, { mode: 'copy', target: { type: 'meeting' } },
-    { mode: 'copy', target: { type: 'todos' }, confirmPrivate: 'yes' }, { mode: ['copy'], target: { type: 'todos' } }]) {
+    { mode: 'copy', target: { type: 'todos' }, confirmPrivate: 'yes' },
+    { mode: 'copy', target: { type: 'todos' }, confirmPrivate: null }, { mode: ['copy'], target: { type: 'todos' } }]) {
     const r = await request(app).post('/api/items/topic/t1/placements').send(b);
     assert.equal(r.status, 400, JSON.stringify(b)); assert.equal(r.body.code, 'INVALID_INPUT');
   }
