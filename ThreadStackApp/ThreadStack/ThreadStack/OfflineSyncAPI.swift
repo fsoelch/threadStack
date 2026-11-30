@@ -34,6 +34,13 @@ final class OfflineSyncAPI {
 
     private let http: OfflineHTTPOperations
 
+    /// `linking: {version >= 1}` im Capabilities-Objekt; fehlendes/defektes Feld (alter Server) = false.
+    /// Einzige Quelle der Regel; der AppState haelt den Wert (`supportsLinking`).
+    static func linkingSupport(in capabilities: [String: Any]) -> Bool {
+        guard let l = capabilities["linking"] as? [String: Any], let v = l["version"] as? Int else { return false }
+        return v >= 1
+    }
+
     init(http: OfflineHTTPOperations) {
         self.http = http
     }
@@ -77,6 +84,8 @@ final class OfflineSyncAPI {
         var body: [String: Any] = ["title": p.title, "description": p.descriptionHTML, "isTodo": p.isTodo,
                                    "clientToken": clientToken, "capturedAt": Self.isoString(capturedAt)]
         if let s = p.snoozedUntil { body["snoozedUntil"] = s }
+        if let d = p.dueDate { body["dueDate"] = d }
+        if let v = p.isPrivate { body["isPrivate"] = v }
         return await call("POST", "/meetings/\(p.meetingId)/topics", body, .createTopic) {
             try JSONDecoder().decode(Topic.self, from: $0)
         }
@@ -105,8 +114,10 @@ final class OfflineSyncAPI {
         guard OfflineIds.isSafeServerId(meetingId), OfflineIds.isSafeServerId(serverId) else {
             return .rejected(.rejected(message: nil))
         }
-        let body: [String: Any] = ["title": p.title, "description": p.descriptionHTML, "isTodo": p.isTodo,
+        var body: [String: Any] = ["title": p.title, "description": p.descriptionHTML, "isTodo": p.isTodo,
                                    "snoozedUntil": Self.nullable(p.snoozedUntil)]
+        if let d = p.dueDate { body["dueDate"] = d }
+        if let v = p.isPrivate { body["isPrivate"] = v }
         return await callVoid("PUT", "/meetings/\(meetingId)/topics/\(serverId)", body)
     }
 
