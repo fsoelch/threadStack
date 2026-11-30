@@ -928,7 +928,7 @@ function handleItemDelete(req, res, ref) {
 }
 
 // Legacy-Alias: "Thema teilen" = Verlinken (mode linked) in ein anderes Meeting.
-app.post(`${A}/meetings/:id/topics/:tid/share`, requireAuth, (req, res) => {
+app.post(`${A}/meetings/:id/topics/:tid/share`, requireAuth, createLimiter, (req, res) => {
   if (!ownsMeeting(req.session.uid, req.params.id)) return res.status(404).json({ error: 'Nicht gefunden' });
   const t = db.prepare('SELECT * FROM topics WHERE id=? AND meeting_id=?').get(req.params.tid, req.params.id);
   if (!t) return res.status(404).json({ error: 'Nicht gefunden' });
@@ -959,7 +959,7 @@ app.post(`${A}/meetings/:id/topics/:tid/share`, requireAuth, (req, res) => {
 });
 
 // Move topic → other meeting  OR  topic → personal todos
-app.post(`${A}/meetings/:id/topics/:tid/move`, requireAuth, (req, res) => {
+app.post(`${A}/meetings/:id/topics/:tid/move`, requireAuth, createLimiter, (req, res) => {
   if (!ownsMeeting(req.session.uid, req.params.id)) return res.status(404).json({ error: 'Nicht gefunden' });
   const t = db.prepare('SELECT * FROM topics WHERE id=? AND meeting_id=?').get(req.params.tid, req.params.id);
   if (!t) return res.status(404).json({ error: 'Nicht gefunden' });
@@ -1007,7 +1007,7 @@ app.post(`${A}/meetings/:id/topics/:tid/move`, requireAuth, (req, res) => {
 });
 
 // Move personal todo → meeting
-app.post(`${A}/todos/:id/move`, requireAuth, (req, res) => {
+app.post(`${A}/todos/:id/move`, requireAuth, createLimiter, (req, res) => {
   const t = db.prepare('SELECT * FROM todos WHERE id=? AND user_id=?').get(req.params.id, req.session.uid);
   if (!t) return res.status(404).json({ error: 'Nicht gefunden' });
   const { targetMeetingId } = req.body || {};
@@ -1018,6 +1018,12 @@ app.post(`${A}/todos/:id/move`, requireAuth, (req, res) => {
   if (archive.isArchived(db, 'meeting', targetMeetingId)) return res.status(404).json({ error: 'Meeting nicht gefunden' });
   if (t.item_id && db.prepare('SELECT 1 FROM topics WHERE item_id=? AND meeting_id=?').get(t.item_id, targetMeetingId)) {
     return failAlreadyPlaced(res);
+  }
+  // Privat -> Meeting macht das Element dort sichtbar: nur mit ausdruecklicher
+  // Bestaetigung (strikt === true), gleicher Fehlertext wie links.createPlacement.
+  if (t.is_private && (req.body || {}).confirmPrivate !== true) {
+    const e = links.PRIVATE_CONFIRM_REQUIRED_ERROR;
+    return fail(res, e.status, e.code, e.message);
   }
   const id = uid();
   db.transaction(() => {
@@ -2701,7 +2707,7 @@ app.get(`${A}/attachments/:refType/:refId`, requireAuth, (req, res) => {
   if (!checkAttachmentOwnership(refType, refId, req.session.uid))
     return res.status(404).json({ error: 'Nicht gefunden' });
   const target = attachmentRef(refType, refId);
-  res.json(db.prepare('SELECT * FROM attachments WHERE ref_type=? AND ref_id=? ORDER BY created_at').all(target.refType, target.refId).map(parseAttachment));
+  res.json(db.prepare('SELECT * FROM attachments WHERE ref_type=? AND ref_id=? AND user_id=? ORDER BY created_at').all(target.refType, target.refId, req.session.uid).map(parseAttachment));
 });
 
 // Delete
@@ -3002,12 +3008,11 @@ app.use(`${A}/backup`, backup.createBackupRouter({
   // (Alt-Backups mit group_id/is_todo, veraltete items). Reparatur ist idempotent.
   rebuildSearchIndex: (d) => {
     rebuildSearchIndex(d);
-    try {
-      const rep = linksMigrate.repairAfterRestore(d, { childOps, now: () => new Date() });
-      removeStoredFiles(rep && rep.storedFiles);
-    } catch (e) {
-      console.error('[links] repair after restore failed:', e && e.message ? e.message : e);
-    }
+    // Fehler NICHT schlucken: restoreFromFile behandelt einen Wurf wie eine
+    // FK-Verletzung (Revert auf Vor-Restore-Backup). Dateien erst nach
+    // erfolgreich committeter Reparatur loeschen.
+    const rep = linksMigrate.repairAfterRestore(d, { childOps, now: () => new Date() });
+    removeStoredFiles(rep && rep.storedFiles);
   },
   now: () => new Date(),
 }));

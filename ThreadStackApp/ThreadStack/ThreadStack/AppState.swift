@@ -1337,8 +1337,14 @@ final class AppState: ObservableObject {
         persistLinkingCapability()
     }
 
-    func moveTodo(id: String, targetMeetingId: String) async throws {
-        try await requestOK("POST", "/todos/\(id)/move", body: ["targetMeetingId": targetMeetingId])
+    /// Verschiebt ein ToDo in ein Meeting. Ein privates ToDo wird dort sichtbar: der Server verlangt
+    /// dann `confirmPrivate == true` (sonst 409 PRIVATE_CONFIRM_REQUIRED -> `LinkAPIError`, der Aufrufer
+    /// zeigt den Privat-Hinweis erneut). Bekannte Codes (ALREADY_PLACED, ...) kommen als `LinkAPIError`.
+    func moveTodo(id: String, targetMeetingId: String, confirmPrivate: Bool = false) async throws {
+        _ = try await linkMutation(.link, "POST", "/todos/\(id)/move",
+                                   body: ["targetMeetingId": targetMeetingId, "confirmPrivate": confirmPrivate],
+                                   as: LinkIgnoredResponse.self,
+                                   targetName: meetings.first { $0.id == targetMeetingId }?.title)
         try await reloadMeetingsAndTodos()
     }
 

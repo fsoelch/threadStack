@@ -97,3 +97,29 @@ test('Boot: DB mit Altspalten vorbefuellt -> loadServer migriert; GET /meetings 
   assert.equal(put.status, 200);
   assert.equal((await agent2.get('/api/todos')).body.filter((x) => x.title === 'Einzel-Todo').length, 1);
 });
+
+test('Restore ueber die echte Route: werfende Reparatur -> Revert, Antwort reverted, Bestand wie vor Restore', async (t) => {
+  const dir = H.setupEnv();
+  t.after(() => H.cleanup(dir));
+  const { app, db } = H.loadServer(H.REPO_ROOT);
+  const admin = H.ensureTestAdmin(db);
+  const agent = await H.login(request, app, admin.username, admin.password);
+  await agent.post('/api/meetings').send({ title: 'Vorher', color: '#6366f1' });
+  const created = await agent.post('/api/backup');
+  const filename = created.body.backup.filename;
+  // Zustand NACH dem Backup, der nach dem fehlgeschlagenen Restore erhalten bleiben muss
+  await agent.post('/api/meetings').send({ title: 'Nachher', color: '#6366f1' });
+
+  const migrate = require('../lib/links/migrate');
+  const orig = migrate.repairAfterRestore;
+  let calls = 0;
+  migrate.repairAfterRestore = (...a) => { calls++; if (calls === 1) throw new Error('kaputt'); return orig(...a); };
+  t.after(() => { migrate.repairAfterRestore = orig; });
+
+  const res = await agent.post(`/api/backup/${filename}/restore`);
+  assert.notEqual(res.status, 200);
+  assert.equal(JSON.stringify(res.body).includes('reverted'), true, JSON.stringify(res.body));
+  assert.equal(calls, 2, 'Reparatur nach Revert erneut ausgefuehrt');
+  const titles = db.prepare('SELECT title FROM meetings').all().map((r) => r.title);
+  assert.ok(titles.includes('Vorher') && titles.includes('Nachher'), 'Bestand wie vor dem Restore');
+});

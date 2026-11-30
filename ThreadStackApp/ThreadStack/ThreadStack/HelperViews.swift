@@ -295,6 +295,22 @@ struct MeetingSelectionRow: View {
     }
 }
 
+/// Reine Entscheidungslogik des Verschieben-Sheets (testbar).
+enum MoveItemLogic {
+    /// Privat-Hinweis gdw. privates ToDo UND ein Ziel-Meeting ist gewaehlt.
+    static func needsPrivateConfirmation(isPrivate: Bool, selectedMeetingId: String) -> Bool {
+        LinkUILogic.needsPrivateConfirmation(isPrivate: isPrivate,
+                                             target: selectedMeetingId.isEmpty ? nil : .meeting(selectedMeetingId))
+    }
+
+    static func canSubmit(loading: Bool, needsTarget: Bool, selectedMeetingId: String,
+                          needsPrivate: Bool, privateConfirmed: Bool) -> Bool {
+        guard !loading else { return false }
+        if needsTarget && selectedMeetingId.isEmpty { return false }
+        return !needsPrivate || privateConfirmed
+    }
+}
+
 struct MoveItemSheet: View {
     let type: MoveItemType
     @EnvironmentObject var state: AppState
@@ -303,8 +319,26 @@ struct MoveItemSheet: View {
     @State private var selectedMeetingId = ""
     @State private var loading = false
     @State private var error: String?
+    @State private var privateConfirmed = false
+    @State private var forcePrivateNotice = false
 
     private var isTodo: Bool { if case .todo = type { return true }; return false }
+
+    /// Privates ToDo -> Meeting macht es dort sichtbar: Hinweis + Pflicht-Bestaetigung
+    /// (gleiche Bausteine wie das Verlinken-Sheet, LinkUILogic).
+    private var todoIsPrivate: Bool {
+        guard case .todo(let id) = type else { return false }
+        return state.todos.first { $0.id == id }?.isPrivate == true
+    }
+
+    private var needsPrivate: Bool {
+        isTodo && MoveItemLogic.needsPrivateConfirmation(isPrivate: todoIsPrivate || forcePrivateNotice,
+                                                         selectedMeetingId: selectedMeetingId)
+    }
+
+    private var selectedMeetingTitle: String {
+        state.meetings.first { $0.id == selectedMeetingId }?.title ?? ""
+    }
 
     private var otherMeetings: [Meeting] {
         switch type {
@@ -333,11 +367,21 @@ struct MoveItemSheet: View {
                             ForEach(otherMeetings) { m in
                                 Button {
                                     selectedMeetingId = m.id
+                                    privateConfirmed = false
                                 } label: {
                                     MeetingSelectionRow(meeting: m, isSelected: selectedMeetingId == m.id)
                                 }
                             }
                         }
+                    }
+                }
+
+                if needsPrivate {
+                    Section {
+                        Label(LinkUILogic.privateNotice(refType: .todo, targetTitle: selectedMeetingTitle),
+                              systemImage: "exclamationmark.triangle")
+                            .font(.footnote)
+                        Toggle(LinkUILogic.sheetPrivateToggle, isOn: $privateConfirmed)
                     }
                 }
 
@@ -349,7 +393,10 @@ struct MoveItemSheet: View {
                 ToolbarItem(placement: .cancellationAction) { Button("Abbrechen") { dismiss() } }
                 ToolbarItem(placement: .confirmationAction) {
                     Button("Verschieben") { move() }
-                        .disabled(loading || ((isTodo || toMeeting) && selectedMeetingId.isEmpty))
+                        .disabled(!MoveItemLogic.canSubmit(loading: loading, needsTarget: isTodo || toMeeting,
+                                                           selectedMeetingId: selectedMeetingId,
+                                                           needsPrivate: needsPrivate,
+                                                           privateConfirmed: privateConfirmed))
                 }
             }
         }
@@ -364,10 +411,21 @@ struct MoveItemSheet: View {
                     let target: String? = toMeeting ? selectedMeetingId : nil
                     try await state.moveTopic(meetingId: mid, id: id, targetMeetingId: target)
                 case .todo(let id):
-                    try await state.moveTodo(id: id, targetMeetingId: selectedMeetingId)
+                    try await state.moveTodo(id: id, targetMeetingId: selectedMeetingId,
+                                             confirmPrivate: needsPrivate && privateConfirmed)
                 }
                 dismiss()
-            } catch { self.error = error.localizedDescription; loading = false }
+            } catch {
+                if let e = error as? LinkAPIError, e.requiresPrivateConfirmation {
+                    // Server verlangt Bestaetigung (z.B. veralteter Stand): Hinweis erneut zeigen.
+                    forcePrivateNotice = true
+                    privateConfirmed = false
+                }
+                self.error = (error is LinkAPIError)
+                    ? LinkUILogic.errorMessage(error, action: .link, targetName: selectedMeetingTitle)
+                    : error.localizedDescription
+                loading = false
+            }
         }
     }
 }
