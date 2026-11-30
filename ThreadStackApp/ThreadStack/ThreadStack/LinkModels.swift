@@ -42,6 +42,12 @@ enum LinkTarget: Equatable, Hashable {
     case meeting(String)
     case todos
 
+    /// Ziel-Meeting-ID (nil bei "Meine ToDos").
+    var meetingId: String? {
+        if case .meeting(let id) = self { return id }
+        return nil
+    }
+
     /// JSON-Body-Fragment `target` des Vertrags.
     var requestBody: [String: Any] {
         switch self {

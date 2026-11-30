@@ -9,6 +9,7 @@
 
 import Testing
 import Foundation
+import UserNotifications
 @testable import ThreadStack
 
 /// Protokolliert Requests des Mock-Servers (thread-sicher).
@@ -69,20 +70,30 @@ private func meetingJSON(_ id: String, topics: [[String: Any]]) -> [String: Any]
 }
 
 /// Mock-Server: Capabilities + Listen; `respond` bedient die Aktionsrouten.
+/// Veraenderlicher Capabilities-Status fuer Tests mit Statuswechsel.
+private final class StatusBox: @unchecked Sendable {
+    private let lock = NSLock()
+    private var v: Int
+    init(_ v: Int) { self.v = v }
+    var value: Int { get { lock.lock(); defer { lock.unlock() }; return v } set { lock.lock(); v = newValue; lock.unlock() } }
+}
+
 @MainActor
-private func makeState(caps: [String: Any]? = capsNew, capsStatus: Int = 200,
+private func makeState(caps: [String: Any]? = capsNew, capsStatus: Int = 200, statusBox: StatusBox? = nil,
                        meetings: [[String: Any]] = [], todos: [[String: Any]] = [],
                        log: ReqLog,
                        respond: @escaping (URLRequest) -> (Int, Data) = { _ in (404, mockJSONData(["error": "x"])) }) -> AppState {
     let s = makeMockAppState { req in
         log.add(req)
         let path = req.url?.path ?? ""
-        if path.hasSuffix("/sync/capabilities") { return (capsStatus, mockJSONData(caps ?? [:])) }
+        if path.hasSuffix("/sync/capabilities") { return (statusBox?.value ?? capsStatus, mockJSONData(caps ?? [:])) }
         if req.httpMethod == "GET", path.hasSuffix("/meetings") { return (200, mockJSONData(meetings)) }
         if req.httpMethod == "GET", path.hasSuffix("/todos") { return (200, mockJSONData(todos)) }
         return respond(req)
     }
     s.currentUser = AppUser(id: "u1", username: "a", role: "user")
+    // Eigener Capability-Speicher je Test (kein Teilen von UserDefaults.standard zwischen parallelen Tests).
+    s.linkingCapabilityDefaults = UserDefaults(suiteName: "link-cap-\(UUID())")!
     return s
 }
 
@@ -97,6 +108,7 @@ private func decodeMeetings(_ arr: [[String: Any]]) throws -> [Meeting] {
 struct LinkCapabilityTests {
     @Test func defaultIsFalse() {
         let s = makeMockAppState { _ in (404, Data()) }
+        s.linkingCapabilityDefaults = UserDefaults(suiteName: "link-cap-\(UUID())")!
         #expect(s.supportsLinking == false)
     }
 
@@ -118,14 +130,17 @@ struct LinkCapabilityTests {
         #expect(s.supportsLinking == false)
     }
 
-    @Test func transportOrServerErrorKeepsPreviousValue() async {
-        let log = ReqLog()
-        let s = makeState(log: log)
+    @Test func serverErrorKeepsPreviousValue() async {
+        let box = StatusBox(200)
+        let s = makeState(statusBox: box, log: ReqLog())
         await s.refreshLinkingCapability()
         #expect(s.supportsLinking == true)
-        let s2 = makeState(capsStatus: 500, log: log)
-        await s2.refreshLinkingCapability()
-        #expect(s2.supportsLinking == false)   // nie ermittelt -> bleibt false
+        box.value = 500
+        await s.refreshLinkingCapability()
+        #expect(s.supportsLinking == true)   // 500 aendert nichts
+        box.value = 404
+        await s.refreshLinkingCapability()
+        #expect(s.supportsLinking == false)  // 404 = alter Server
     }
 
     @Test func malformedLinkingFieldIsFalse() {
@@ -492,12 +507,36 @@ struct LinkScopeTests {
         #expect(log.all.count == before)
     }
 
-    @Test func relinkedMovesCurrentFirstKeepingOrder() {
+    @Test func relinkedFollowsContractOrder() {
+        // [A (current), todos, B] -> fuer B: [B, todos, A]
         let info = try! JSONDecoder().decode(LinkInfo.self, from: mockJSONData(
-            linkInfoJSON(placements: [pl("a", current: true), pl("b"), pl("c")])))
-        let r = AppState.relinked(info, currentType: .topic, currentId: "c")
-        #expect(r.placements.map(\.refId) == ["c", "a", "b"])
+            linkInfoJSON(placements: [pl("a", meeting: "m1", current: true), pl("d", .todos), pl("b", meeting: "m2")])))
+        let r = AppState.relinked(info, currentType: .topic, currentId: "b")
+        #expect(r.placements.map(\.refId) == ["b", "d", "a"])
         #expect(r.placements.map(\.isCurrent) == [true, false, false])
+    }
+
+    @Test func sortedPlacementsKeepsServerOrderAndArchivedLast() {
+        func p(_ id: String, archived: Bool = false) -> LinkPlacement {
+            LinkPlacement(refType: .topic, refId: id, location: .meeting, meetingId: "m", archived: archived)
+        }
+        let cur = LinkPlacement(refType: .topic, refId: "cur", location: .meeting, meetingId: "m", isCurrent: true)
+        let todo = LinkPlacement(refType: .todo, refId: "td", location: .todos)
+        let sorted = LinkLogic.sortedPlacements([p("arch", archived: true), p("x"), todo, p("y"), cur])
+        #expect(sorted.map(\.refId) == ["cur", "td", "x", "y", "arch"])
+    }
+
+    @Test func deleteTopicHereAppliesRemainingAndRemovesLocally() async throws {
+        let log = ReqLog()
+        let remaining = linkInfoJSON(placements: [pl("d1", .todos, current: true)], id: nil)
+        let s = try await stateWithTodos(log: log) { _ in
+            (200, mockJSONData(["ok": true, "scope": "here", "itemDeleted": false, "removedCount": 1,
+                                "remaining": ["refType": "todo", "refId": "d1", "linkInfo": remaining]]))
+        }
+        try await s.deleteTopic(meetingId: "m1", id: "t1")
+        #expect(log.calls("DELETE", "/meetings/m1/topics/t1")[0].query == "scope=here")
+        #expect(s.meetings[0].topics.isEmpty)
+        #expect(s.todos[0].linkInfo?.linked == false)
     }
 }
 
@@ -505,7 +544,9 @@ struct LinkScopeTests {
 
 struct LinkNotificationDedupeTests {
     private func cand(_ id: String, key: String, title: String = "T") -> NotificationCandidate {
-        NotificationCandidate(notificationId: id, key: key, title: title, isPrivate: false, fireAt: Date().addingTimeInterval(3600))
+        NotificationCandidate(notificationId: id, key: key, title: title, isPrivate: false,
+                              fireAt: Date().addingTimeInterval(3600), isTopic: false,
+                              notificationTitle: NotificationScheduler.wakeTitle)
     }
 
     @Test func linkedItemYieldsOneNotificationAndCancelsDuplicates() {
@@ -569,8 +610,8 @@ struct LinkTopicFieldsTests {
     @Test func reminderFirePrefersSnoozeThenTimedDueDateOfOpenItems() {
         let future = ISO8601DateFormatter().string(from: Date().addingTimeInterval(7200))
         let future2 = ISO8601DateFormatter().string(from: Date().addingTimeInterval(9000))
-        #expect(AppState.reminderFire(snoozedUntil: future, dueDate: future2, done: false)?.1 == "ThreadStack — aufgewacht")
-        #expect(AppState.reminderFire(snoozedUntil: nil, dueDate: future2, done: false)?.1 == "ThreadStack — Erinnerung")
+        #expect(AppState.reminderFire(snoozedUntil: future, dueDate: future2, done: false)?.title == NotificationScheduler.wakeTitle)
+        #expect(AppState.reminderFire(snoozedUntil: nil, dueDate: future2, done: false)?.title == NotificationScheduler.reminderTitle)
         #expect(AppState.reminderFire(snoozedUntil: nil, dueDate: future2, done: true) == nil)
         #expect(AppState.reminderFire(snoozedUntil: nil, dueDate: "2099-01-01", done: false) == nil)   // nur Datum
         #expect(AppState.reminderFire(snoozedUntil: nil, dueDate: nil, done: false) == nil)
@@ -586,6 +627,7 @@ private final class BodyBox: @unchecked Sendable {
     func last(_ m: String) -> [String: Any]? { lock.lock(); defer { lock.unlock() }; return bodies.last { $0.0 == m }?.1 }
 }
 
+@MainActor
 struct LinkOutboxFieldsTests {
     @Test func oldStoredPayloadWithoutNewFieldsStillDecodes() throws {
         let old = #"{"meetingId":"m1","title":"T","descriptionHTML":"","isTodo":false}"#
@@ -701,5 +743,113 @@ struct LinkNotificationBodyTests {
         #expect(NotificationScheduler.body(title: "X", isPrivate: true, isTopic: true) == "Ein privates Thema ist fällig")
         #expect(NotificationScheduler.body(title: "X", isPrivate: true, isTopic: false) == "Ein privates Todo ist fällig")
         #expect(NotificationScheduler.body(title: "X", isPrivate: false, isTopic: true) == "X")
+    }
+}
+
+
+// MARK: - Erinnerungs-Planung (eine Logik), Restore ueber Login, Benachrichtigungen
+
+/// Letzter bekannter Zustand je Notification-ID (geplant/storniert), thread-sicher.
+@MainActor
+private final class NotifLog {
+    static let shared = NotifLog()
+    private var state: [String: Bool] = [:]
+    func install() {
+        NotificationScheduler.shared.observer = { [weak self] id, scheduled in
+            MainActor.assumeIsolated { self?.state[id] = scheduled }
+        }
+    }
+    func scheduledIds() -> Set<String> { Set(state.filter { $0.value }.keys) }
+}
+
+@MainActor
+struct LinkReminderTests {
+    private func future(_ seconds: TimeInterval = 7200) -> String {
+        ISO8601DateFormatter().string(from: Date().addingTimeInterval(seconds))
+    }
+
+    /// Beobachtet Plan-/Storno-Aufrufe (Notification Center ist im Test ohne Berechtigung nicht lesbar).
+    /// Gemeinsamer Logger; Tests filtern ueber eindeutige IDs.
+    private func pendingIds() -> Set<String> {
+        NotifLog.shared.install()
+        return NotifLog.shared.scheduledIds()
+    }
+
+    @Test func confirmedPrivateTopicUsesNeutralTopicBody() throws {
+        let t = try JSONDecoder().decode(Topic.self, from: mockJSONData(
+            topicJSON("t1", snooze: future()).merging(["isPrivate": true]) { $1 }))
+        let c = try #require(AppState.reminderCandidate(topic: t, meetingId: "m1"))
+        #expect(c.notificationId == "topic-m1-t1")
+        #expect(c.isTopic && c.isPrivate)
+        #expect(c.notificationTitle == NotificationScheduler.wakeTitle)
+        #expect(NotificationScheduler.body(title: c.title, isPrivate: c.isPrivate, isTopic: c.isTopic) == "Ein privates Thema ist fällig")
+    }
+
+    @Test func todoCandidateUsesDueReminderTitleAndTodoBody() throws {
+        var d = todoJSON("d1")
+        d["dueDate"] = future(); d["isPrivate"] = true
+        let t = try JSONDecoder().decode(TodoItem.self, from: mockJSONData(d))
+        let c = try #require(AppState.reminderCandidate(todo: t))
+        #expect(c.notificationId == "todo-d1")
+        #expect(c.notificationTitle == NotificationScheduler.reminderTitle)
+        #expect(!c.isTopic)
+        #expect(NotificationScheduler.body(title: c.title, isPrivate: c.isPrivate, isTopic: c.isTopic) == "Ein privates Todo ist fällig")
+        #expect(AppState.reminderCandidate(todo: try JSONDecoder().decode(TodoItem.self, from: mockJSONData(todoJSON("d2")))) == nil)
+    }
+
+    @Test func linkedItemsShareNotificationKey() throws {
+        let li = linkInfoJSON(placements: [pl("d1", .todos, current: true), pl("t1", meeting: "m1")], id: "itX")
+        let li2 = linkInfoJSON(placements: [pl("t1", meeting: "m1", current: true), pl("d1", .todos)], id: "itX")
+        let todo = try JSONDecoder().decode(TodoItem.self, from: mockJSONData(todoJSON("d1", linkInfo: li, snooze: future())))
+        let topic = try JSONDecoder().decode(Topic.self, from: mockJSONData(topicJSON("t1", linkInfo: li2, snooze: future())))
+        #expect(AppState.reminderCandidate(todo: todo)?.key == AppState.reminderCandidate(topic: topic, meetingId: "m1")?.key)
+    }
+
+    @Test func resyncSchedulesOnePerLinkedItemAndCancelsDuplicate() async throws {
+        let id = UUID().uuidString
+        let dId = "d" + id, tId = "t" + id
+        let li = linkInfoJSON(placements: [pl(dId, .todos, current: true), pl(tId, meeting: "mR")], id: "it" + id)
+        let li2 = linkInfoJSON(placements: [pl(tId, meeting: "mR", current: true), pl(dId, .todos)], id: "it" + id)
+        let s = makeState(log: ReqLog())
+        s.todos = try JSONDecoder().decode([TodoItem].self, from: mockJSONData([todoJSON(dId, linkInfo: li, snooze: future())]))
+        s.meetings = try decodeMeetings([meetingJSON("mR", topics: [topicJSON(tId, linkInfo: li2, snooze: future())])])
+        // Vorab ein Duplikat unter der Topic-ID einplanen (z.B. durch ein Formular)
+        NotificationScheduler.shared.schedule(NotificationCandidate(
+            notificationId: "topic-mR-\(tId)", key: "x", title: "T", isPrivate: false,
+            fireAt: Date().addingTimeInterval(7200), isTopic: true, notificationTitle: NotificationScheduler.wakeTitle))
+        _ = pendingIds()   // Logger installieren
+        s.resyncSnoozeNotifications()
+        let ids = pendingIds()
+        #expect(ids.contains("todo-\(dId)"))
+        #expect(!ids.contains("topic-mR-\(tId)"))
+        NotificationScheduler.shared.cancel(id: "todo-\(dId)")
+    }
+
+    @Test func reloadCancelsNotificationsOfVanishedPlacements() async throws {
+        let id = UUID().uuidString
+        let dId = "d" + id
+        let s = makeState(todos: [], log: ReqLog())   // Server kennt das Todo nicht mehr
+        s.todos = try JSONDecoder().decode([TodoItem].self, from: mockJSONData([todoJSON(dId, snooze: future())]))
+        _ = pendingIds()   // Logger installieren
+        s.resyncSnoozeNotifications()
+        #expect(pendingIds().contains("todo-\(dId)"))
+        try await s.reloadMeetingsAndTodos()
+        #expect(s.todos.isEmpty)
+        #expect(!pendingIds().contains("todo-\(dId)"))
+    }
+
+    @Test func loginRestoresStoredCapability() async throws {
+        let s = makeState(log: ReqLog()) { req in
+            if req.url?.path.hasSuffix("/login") == true {
+                return (200, mockJSONData(["id": "u1", "username": "a", "role": "user"]))
+            }
+            return (200, mockJSONData(["ok": true]))
+        }
+        s.currentUser = nil
+        let scope = OfflineScope.normalize(serverURL: s.serverURL) + "|u1"
+        s.linkingCapabilityDefaults.set(["scope": scope, "supported": true], forKey: "linkingCapability.v1")
+        #expect(s.supportsLinking == false)
+        try await s.login(username: "a", password: "pw")
+        #expect(s.supportsLinking == true)
     }
 }

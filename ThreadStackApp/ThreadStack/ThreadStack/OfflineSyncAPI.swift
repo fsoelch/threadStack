@@ -34,12 +34,8 @@ final class OfflineSyncAPI {
 
     private let http: OfflineHTTPOperations
 
-    /// Verlinkungskonzept (I2): Ergebnis der `linking`-Capability des letzten erfolgreichen
-    /// `capabilities()`-Aufrufs; `nil` = noch nicht ermittelt.
-    private(set) var linkingSupported: Bool?
-
     /// `linking: {version >= 1}` im Capabilities-Objekt; fehlendes/defektes Feld (alter Server) = false.
-    /// Wird auch vom AppState genutzt (eine Stelle fuer die Regel).
+    /// Einzige Quelle der Regel; der AppState haelt den Wert (`supportsLinking`).
     static func linkingSupport(in capabilities: [String: Any]) -> Bool {
         guard let l = capabilities["linking"] as? [String: Any], let v = l["version"] as? Int else { return false }
         return v >= 1
@@ -69,7 +65,6 @@ final class OfflineSyncAPI {
         if status == 401 { return Self.jsonObject(data) != nil ? .unauthorized : .transient }
         if status == 404 { return .unsupported }
         guard status == 200, let obj = Self.jsonObject(data) else { return .transient }
-        linkingSupported = Self.linkingSupport(in: obj)
         if let ic = obj["idempotentCreate"] as? [String: Any], let v = ic["version"] as? Int, v >= 1 {
             return .supported
         }

@@ -117,6 +117,20 @@ enum LinkLogic {
                               current: currentIndex.map { valid[$0] }, others: others)
     }
 
+    /// Vertragsreihenfolge der Ablagen (Schnittstelle 1): `isCurrent` zuerst, dann "Meine ToDos", dann
+    /// nicht archivierte Meetings, archivierte zuletzt; innerhalb einer Gruppe bleibt die uebergebene
+    /// (Server-)Reihenfolge erhalten (stabil).
+    static func sortedPlacements(_ placements: [LinkPlacement]) -> [LinkPlacement] {
+        func rank(_ p: LinkPlacement) -> Int {
+            if p.isCurrent { return 0 }
+            if p.location == .todos { return 1 }
+            return p.archived ? 3 : 2
+        }
+        return placements.enumerated()
+            .sorted { (rank($0.element), $0.offset) < (rank($1.element), $1.offset) }
+            .map { $0.element }
+    }
+
     // MARK: Zielauswahl
 
     /// Alle Zielzeilen in Anzeige-Reihenfolge: "Meine ToDos" zuerst, dann nicht archivierte

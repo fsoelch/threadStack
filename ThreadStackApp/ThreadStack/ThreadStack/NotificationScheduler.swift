@@ -2,7 +2,7 @@ import Foundation
 import UserNotifications
 
 /// Verlinkungskonzept (I2, Story 13): Kandidat fuer eine Snooze-/Faelligkeits-Benachrichtigung einer Ablage.
-struct NotificationCandidate: Equatable {
+nonisolated struct NotificationCandidate: Equatable {
     /// Bezeichner der Systembenachrichtigung ("todo-<id>" / "topic-<meetingId>-<id>").
     let notificationId: String
     /// Dedupe-Schluessel (`LinkLogic.notificationKey`).
@@ -11,13 +11,13 @@ struct NotificationCandidate: Equatable {
     let isPrivate: Bool
     let fireAt: Date
     /// true fuer Themen (neutraler Text "privates Thema"), false fuer ToDos.
-    var isTopic: Bool = false
-    /// Ueberschrift der Systembenachrichtigung (Wecker vs. Faelligkeits-Erinnerung).
-    var notificationTitle: String = "ThreadStack — aufgewacht"
+    let isTopic: Bool
+    /// Ueberschrift der Systembenachrichtigung (`NotificationScheduler.wakeTitle` / `.reminderTitle`).
+    let notificationTitle: String
 }
 
 /// Ergebnis der Dedupe-Planung: je Item genau EINE Benachrichtigung.
-struct NotificationPlan: Equatable {
+nonisolated struct NotificationPlan: Equatable {
     var schedule: [NotificationCandidate] = []
     /// Bezeichner der uebrigen Ablagen desselben Items (Duplikate), die zu stornieren sind.
     var cancel: [String] = []
@@ -30,6 +30,12 @@ struct NotificationPlan: Equatable {
 @MainActor
 final class NotificationScheduler {
     static let shared = NotificationScheduler()
+    /// Ueberschrift fuer "Schlafen bis" (Wecker) bzw. Faelligkeits-Erinnerung.
+    /// Test-Seam: wird bei jedem Planen (`true`) bzw. Stornieren (`false`) einer ID aufgerufen. In Produktion nil
+    /// (das echte Notification Center ist im Testlauf ohne Berechtigung nicht beobachtbar).
+    var observer: ((_ id: String, _ scheduled: Bool) -> Void)?
+    nonisolated static let wakeTitle = "ThreadStack — aufgewacht"
+    nonisolated static let reminderTitle = "ThreadStack — Erinnerung"
     private init() {}
 
     func requestPermissionIfNeeded() {
@@ -53,10 +59,11 @@ final class NotificationScheduler {
     /// `notificationTitle`: Überschrift der Systembenachrichtigung — Aufrufer
     /// passen sie an den Auslöser an (z. B. Fälligkeits-Erinnerung vs. Snooze-Wecker).
     func reschedule(id: String, title: String, fireAt: Date?, isPrivate: Bool = false, isTopic: Bool = false,
-                     notificationTitle: String = "ThreadStack — aufgewacht") {
+                     notificationTitle: String = NotificationScheduler.wakeTitle) {
         let center = UNUserNotificationCenter.current()
         center.removePendingNotificationRequests(withIdentifiers: [id])
-        guard let fireAt, fireAt > Date() else { return }
+        guard let fireAt, fireAt > Date() else { observer?(id, false); return }
+        observer?(id, true)
         requestPermissionIfNeeded()
         let content = UNMutableNotificationContent()
         content.title = notificationTitle
@@ -87,10 +94,13 @@ final class NotificationScheduler {
     /// Wendet einen Plan an (idempotent, siehe `reschedule`/`cancel`).
     func apply(_ plan: NotificationPlan) {
         for id in plan.cancel { cancel(id: id) }
-        for c in plan.schedule {
-            reschedule(id: c.notificationId, title: c.title, fireAt: c.fireAt, isPrivate: c.isPrivate, isTopic: c.isTopic,
-                       notificationTitle: c.notificationTitle)
-        }
+        for c in plan.schedule { schedule(c) }
+    }
+
+    /// Plant genau einen Kandidaten (ersetzt eine bestehende Benachrichtigung gleicher ID).
+    func schedule(_ c: NotificationCandidate) {
+        reschedule(id: c.notificationId, title: c.title, fireAt: c.fireAt, isPrivate: c.isPrivate,
+                   isTopic: c.isTopic, notificationTitle: c.notificationTitle)
     }
 
     /// Inhaltsloser Text fuer private Eintraege, passend zum Typ.
@@ -100,6 +110,7 @@ final class NotificationScheduler {
     }
 
     func cancel(id: String) {
+        observer?(id, false)
         UNUserNotificationCenter.current().removePendingNotificationRequests(withIdentifiers: [id])
     }
 
