@@ -338,24 +338,27 @@ struct LinkedPlacementsHintLogicTests {
 }
 
 struct TopicFormDueLogicTests {
-    @Test func noBodyWhenUnchanged() {
-        #expect(LinkUILogic.topicDueBody(dueDate: nil, isPrivate: false, originalDueDate: nil, originalIsPrivate: false) == nil)
-        #expect(LinkUILogic.topicDueBody(dueDate: "2026-12-01", isPrivate: true, originalDueDate: "2026-12-01", originalIsPrivate: true) == nil)
-        #expect(LinkUILogic.topicDueBody(dueDate: nil, isPrivate: false, originalDueDate: "", originalIsPrivate: false) == nil)
+    @Test func valueRoundTripsDateOnlyAndReminder() {
+        let dateOnly = DueAndPrivateValue(dueString: "2026-12-01", isPrivate: true)
+        #expect(dateOnly.hasDueDate && !dateOnly.reminderEnabled && dateOnly.isPrivate)
+        #expect(dateOnly.dueString == "2026-12-01")
+        let withTime = DueAndPrivateValue(dueString: "2026-12-01T09:30:00Z", isPrivate: false)
+        #expect(withTime.hasDueDate && withTime.reminderEnabled)
+        #expect(withTime.dueString?.count ?? 0 > 10)
     }
 
-    @Test func bodyContainsOnlyChangedFields() {
-        let due = LinkUILogic.topicDueBody(dueDate: "2026-12-01", isPrivate: false, originalDueDate: nil, originalIsPrivate: false)
-        #expect(due?["dueDate"] as? String == "2026-12-01")
-        #expect(due?["isPrivate"] == nil)
-        let priv = LinkUILogic.topicDueBody(dueDate: nil, isPrivate: true, originalDueDate: nil, originalIsPrivate: false)
-        #expect(priv?["isPrivate"] as? Bool == true)
-        #expect(priv?["dueDate"] == nil)
+    @Test func emptyOrMissingDueMeansNoDueDate() {
+        #expect(!DueAndPrivateValue(dueString: nil, isPrivate: false).hasDueDate)
+        #expect(!DueAndPrivateValue(dueString: "", isPrivate: false).hasDueDate)
+        #expect(DueAndPrivateValue().dueString == nil)
     }
 
-    @Test func removingDueDateSendsNull() {
-        let body = LinkUILogic.topicDueBody(dueDate: nil, isPrivate: false, originalDueDate: "2026-12-01", originalIsPrivate: false)
-        #expect(body?["dueDate"] is NSNull)
+    @Test func clearingExistingDueSendsEmptyString() {
+        let none = DueAndPrivateValue()
+        #expect(none.dueStringForUpdate(hadDueDate: true) == "")
+        #expect(none.dueStringForUpdate(hadDueDate: false) == nil)
+        var set = DueAndPrivateValue(); set.hasDueDate = true
+        #expect(set.dueStringForUpdate(hadDueDate: true) == set.dueString)
     }
 
     @Test func detailsSummaryIncludesDueAndPrivate() {
@@ -366,5 +369,47 @@ struct TopicFormDueLogicTests {
         #expect(TopicFormDetailsSummary.isExpandedByDefault(hasSnooze: false, hasDueDate: true))
         #expect(TopicFormDetailsSummary.isExpandedByDefault(hasSnooze: false, isPrivate: true))
         #expect(!TopicFormDetailsSummary.isExpandedByDefault(hasSnooze: false))
+    }
+}
+
+struct DueBadgeAndNoticeLogicTests {
+    @Test func dueStatusRelativeToToday() {
+        #expect(DueBadgeView.status(dueDate: nil) == .none)
+        #expect(DueBadgeView.status(dueDate: "", today: "2026-05-05") == .none)
+        #expect(DueBadgeView.status(dueDate: "2026-05-04", today: "2026-05-05") == .overdue)
+        #expect(DueBadgeView.status(dueDate: "2026-05-05T10:00:00Z", today: "2026-05-05") == .today)
+        #expect(DueBadgeView.status(dueDate: "2026-05-06", today: "2026-05-05") == .future)
+        #expect(DueBadgeView.formatted(dueDate: nil) == nil)
+    }
+
+    @Test func dueLabels() {
+        #expect(DueBadgeView.label(status: .overdue, text: "1.5.") == "Überfällig: 1.5.")
+        #expect(DueBadgeView.label(status: .today, text: "1.5.") == "Heute: 1.5.")
+        #expect(DueBadgeView.label(status: .future, text: "1.5.") == "Fällig: 1.5.")
+    }
+
+    @Test func navigationAnnouncement() {
+        #expect(LinkUILogic.navigationAnnouncement(refType: .topic, label: "Meeting B") == "Thema geöffnet in Meeting B")
+        #expect(LinkUILogic.navigationAnnouncement(refType: .todo, label: "Meine ToDos") == "ToDo geöffnet in Meine ToDos")
+        #expect(LinkUILogic.highlightDuration == 2)
+    }
+
+    @Test func migrationNoticeShownOnlyOnceAndWithCapability() {
+        #expect(LinkUILogic.shouldShowMigrationNotice(supportsLinking: true, loggedIn: true, dismissed: false))
+        #expect(!LinkUILogic.shouldShowMigrationNotice(supportsLinking: true, loggedIn: true, dismissed: true))
+        #expect(!LinkUILogic.shouldShowMigrationNotice(supportsLinking: false, loggedIn: true, dismissed: false))
+        #expect(!LinkUILogic.shouldShowMigrationNotice(supportsLinking: true, loggedIn: false, dismissed: false))
+        #expect(LinkUILogic.migrationNoticeKey(username: "a") != LinkUILogic.migrationNoticeKey(username: "b"))
+        #expect(LinkUILogic.migrationNoticeText.contains("„verknüpfte Items“"))
+    }
+
+    @MainActor @Test func reminderCandidateDedupesLinkedItemsByLinkId() {
+        let li = LinkInfo(id: "it1", linked: true, allDone: false, placements: [
+            LinkPlacement(refType: .topic, refId: "t1", location: .meeting, meetingId: "m1", isCurrent: true),
+            LinkPlacement(refType: .topic, refId: "t2", location: .meeting, meetingId: "m2"),
+        ])
+        #expect(LinkLogic.notificationKey(linkInfo: li, refType: .topic, refId: "t1") == "it1")
+        #expect(LinkLogic.notificationKey(linkInfo: nil, refType: .todo, refId: "x") == "todo:x")
+        #expect(NotificationScheduler.reminderTitle == "ThreadStack — Erinnerung")
     }
 }

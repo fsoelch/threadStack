@@ -281,26 +281,33 @@ enum LinkUILogic {
 
     static let onlyHereDoneBadgeText = "Nur hier erledigt"
 
+    /// VoiceOver-Ansage nach Chip-Navigation (UX Story 5): "Thema geöffnet in Meeting B".
+    static func navigationAnnouncement(refType: LinkRefType, label: String) -> String {
+        "\(refType == .topic ? "Thema" : "ToDo") geöffnet in \(label)"
+    }
+
+    /// Dauer des Ziel-Highlights nach Navigation (UX S2: 2 s).
+    static let highlightDuration: TimeInterval = 2
+
+    // MARK: Migrations-Einmalhinweis (UX S8, Text identisch zum Web)
+
+    static let migrationNoticeText = "Geteilte Themen und als ToDo markierte Themen sind jetzt „verknüpfte Items“. Sie erkennen sie an der Zeile „Auch in: ...“. Ihre Daten sind unverändert."
+    static let migrationNoticeDismissLabel = "Hinweis schließen"
+
+    /// UserDefaults-Flag je Benutzer (mehrere Konten auf einem Geraet).
+    static func migrationNoticeKey(username: String?) -> String {
+        "linkMigrationNoticeDismissed.\(username ?? "")"
+    }
+
+    static func shouldShowMigrationNotice(supportsLinking: Bool, loggedIn: Bool, dismissed: Bool) -> Bool {
+        supportsLinking && loggedIn && !dismissed
+    }
+
     /// Archivansicht (readOnly): Hinweis ohne Aktionen (UX Story 10).
     static func readOnlyNote(_ linkInfo: LinkInfo?) -> String? {
         let others = LinkLogic.alsoInEntries(linkInfo).map { $0.label }
         guard !others.isEmpty else { return nil }
         return "Stand von heute (verknüpft mit \(others.joined(separator: ", "))). Hier nicht bearbeitbar."
-    }
-
-    // MARK: Themen-Formular (K8)
-
-    /// Request-Body fuer Faelligkeit/Privat an Themen. nil = nichts zu senden (unveraendert).
-    static func topicDueBody(dueDate: String?, isPrivate: Bool,
-                             originalDueDate: String?, originalIsPrivate: Bool) -> [String: Any]? {
-        let origDue = (originalDueDate?.isEmpty ?? true) ? nil : originalDueDate
-        let due = (dueDate?.isEmpty ?? true) ? nil : dueDate
-        var body: [String: Any] = [:]
-        if due != origDue {
-            if let due { body["dueDate"] = due } else { body["dueDate"] = NSNull() }
-        }
-        if isPrivate != originalIsPrivate { body["isPrivate"] = isPrivate }
-        return body.isEmpty ? nil : body
     }
 }
 

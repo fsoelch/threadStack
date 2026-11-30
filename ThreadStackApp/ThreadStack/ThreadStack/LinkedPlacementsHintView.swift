@@ -8,6 +8,7 @@
 //
 
 import SwiftUI
+import Combine
 
 /// Umbrechendes Chip-Layout (Dynamic Type bis AX5: Chips brechen um statt abzuschneiden).
 struct LinkChipFlowLayout: Layout {
@@ -53,6 +54,7 @@ struct LinkedPlacementsHintView: View {
     var isReadOnly: Bool = false
 
     @EnvironmentObject private var graphStore: GraphStore
+    @EnvironmentObject private var highlight: LinkHighlightStore
     @State private var expanded = false
     @State private var archiveTarget: ArchivedMeetingTarget?
 
@@ -138,12 +140,21 @@ struct LinkedPlacementsHintView: View {
         .accessibilityLabel("\(hidden) weitere Stellen anzeigen")
     }
 
+    /// 2-s-Highlight des Ziel-Items + VoiceOver-Ansage (UX Story 5).
+    private func announce(_ e: LinkAlsoInEntry) {
+        highlight.request(refId: e.nav.refId)
+        AccessibilityNotification.Announcement(
+            LinkUILogic.navigationAnnouncement(refType: e.nav.refType, label: e.label)).post()
+    }
+
     private func open(_ e: LinkAlsoInEntry) {
         switch LinkUILogic.navigation(for: e.nav) {
         case .openArchive(let mid): archiveTarget = ArchivedMeetingTarget(id: mid)
         // Bestehender Navigationskanal (ContentView konsumiert `navigationRequest`, wie "Öffnen" im Graph).
-        case .meeting(let mid): graphStore.navigationRequest = .meeting(meetingId: mid)
-        case .todos: graphStore.navigationRequest = .todos
+        case .meeting(let mid):
+            announce(e); graphStore.navigationRequest = .meeting(meetingId: mid)
+        case .todos:
+            announce(e); graphStore.navigationRequest = .todos
         case .none: break
         }
     }
@@ -161,6 +172,76 @@ struct OnlyHereDoneBadge: View {
                 .background(DS.green.opacity(0.12))
                 .foregroundStyle(DS.green)
                 .clipShape(Capsule())
+        }
+    }
+}
+
+/// Hebt nach Chip-Navigation fuer kurze Zeit das Ziel-Item hervor (ContentView haelt die Instanz).
+@MainActor
+final class LinkHighlightStore: ObservableObject {
+    @Published private(set) var refId: String?
+    private var clearTask: Task<Void, Never>?
+
+    func request(refId: String) {
+        self.refId = refId
+        clearTask?.cancel()
+        clearTask = Task { [weak self] in
+            try? await Task.sleep(nanoseconds: UInt64(LinkUILogic.highlightDuration * 1_000_000_000))
+            guard !Task.isCancelled else { return }
+            self?.refId = nil
+        }
+    }
+}
+
+private struct LinkHighlightModifier: ViewModifier {
+    let refId: String
+    @EnvironmentObject private var highlight: LinkHighlightStore
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    func body(content: Content) -> some View {
+        let active = highlight.refId == refId
+        content
+            .background(active ? DS.accent.opacity(0.18) : Color.clear)
+            .overlay(RoundedRectangle(cornerRadius: DS.radiusS)
+                .stroke(DS.accent, lineWidth: active ? 2 : 0))
+            // Reduced Motion: ohne Animation.
+            .animation(reduceMotion ? nil : .easeInOut(duration: 0.25), value: active)
+    }
+}
+
+extension View {
+    /// Markiert die Zeile/Karte `refId` (Ablage-ID) kurz nach "Auch in"-Navigation.
+    func linkHighlight(refId: String) -> some View { modifier(LinkHighlightModifier(refId: refId)) }
+}
+
+/// Einmal-Hinweis nach der Migration (UX S8): schliessbar, nicht modal, Flag je Benutzer.
+struct LinkMigrationNoticeView: View {
+    @EnvironmentObject private var state: AppState
+    @State private var dismissedTick = 0
+
+    private var key: String { LinkUILogic.migrationNoticeKey(username: state.currentUser?.username) }
+
+    var body: some View {
+        let dismissed = UserDefaults.standard.bool(forKey: key)
+        if LinkUILogic.shouldShowMigrationNotice(supportsLinking: state.supportsLinking,
+                                                 loggedIn: state.currentUser != nil, dismissed: dismissed) {
+            HStack(alignment: .top, spacing: 8) {
+                Image(systemName: "link").foregroundStyle(DS.accent).accessibilityHidden(true)
+                Text(LinkUILogic.migrationNoticeText).font(.footnote)
+                Spacer(minLength: 4)
+                Button {
+                    UserDefaults.standard.set(true, forKey: key)
+                    dismissedTick += 1
+                } label: {
+                    Image(systemName: "xmark").font(.footnote)
+                        .frame(minWidth: 44, minHeight: 44)
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel(LinkUILogic.migrationNoticeDismissLabel)
+            }
+            .padding(.horizontal, 12).padding(.vertical, 6)
+            .background(DS.accent.opacity(0.10))
+            .accessibilityElement(children: .contain)
         }
     }
 }

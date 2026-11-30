@@ -743,9 +743,11 @@ struct TopicRowView: View {
         if isReadOnly {
             rowContent
                 .opacity(topic.isSnoozed ? 0.7 : 1)
+                .linkHighlight(refId: topic.id)
         } else {
             rowContent
                 .opacity(topic.isSnoozed ? 0.7 : 1)
+                .linkHighlight(refId: topic.id)
                 .swipeActions(edge: .trailing) {
                     Button(role: .destructive) {
                         performDelete()
@@ -824,6 +826,10 @@ struct TopicRowView: View {
                             .lineLimit(2)
                     }
 
+                    // Faelligkeit an Themen (K8): gleicher Baustein wie bei ToDos.
+                    if !topic.done, DueBadgeView.formatted(dueDate: topic.dueDate) != nil {
+                        DueBadgeView(dueDate: topic.dueDate)
+                    }
                     if topic.isSnoozed, let wake = topic.snoozeWakeFormatted {
                         Label("Wacht auf am \(wake)", systemImage: "moon.zzz.fill")
                             .scaledFont(.caption2).foregroundStyle(.secondary)

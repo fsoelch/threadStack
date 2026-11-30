@@ -416,6 +416,7 @@ struct TodoRowView: View {
         .listRowSeparator(.hidden)
         .listRowBackground(Color.clear)
         .opacity(todo.isSnoozed ? 0.7 : 1)
+        .linkHighlight(refId: todo.id)
         .onAppear {
             if TodoOverviewLogic.shouldStartPolling(done: todo.done, isReadOnly: false, pair: aiSummary) {
                 Task { await summaryStore.poll(refs: [summaryRef]) }
@@ -549,8 +550,8 @@ struct TodoRowView: View {
 
                     if (!todo.done && todo.dueDateFormatted != nil) || pendingSummary != nil {
                         HStack(spacing: 4) {
-                            if !todo.done, let due = todo.dueDateFormatted {
-                                dueBadge(text: due, status: todo.dueStatus)
+                            if !todo.done, todo.dueDateFormatted != nil {
+                                DueBadgeView(dueDate: todo.dueDate)
                             }
                             // Offline-Kennzeichnung neben dem Fälligkeits-Badge.
                             if let pendingSummary {
@@ -613,26 +614,6 @@ struct TodoRowView: View {
         } else {
             Circle().stroke(DS.neutralRing, lineWidth: 1.5).frame(width: 16, height: 16)
         }
-    }
-
-    @ViewBuilder
-    private func dueBadge(text: String, status: DueStatus) -> some View {
-        let (bg, fg, label): (Color, Color, String) = {
-            switch status {
-            case .overdue: return (DS.dangerBg, DS.dangerFg, "Überfällig: \(text)")
-            case .today:   return (DS.warningBg, DS.warningFg, "Heute: \(text)")
-            default:       return (DS.accentLight, DS.accentDark, "Fällig: \(text)")
-            }
-        }()
-        HStack(spacing: 3) {
-            Image(systemName: "calendar").font(.system(size: 9))
-            Text(label)
-        }
-        .scaledFont(.caption2).fontWeight(.medium)
-        .padding(.horizontal, 6).padding(.vertical, 2)
-        .background(bg)
-        .foregroundStyle(fg)
-        .clipShape(Capsule())
     }
 
     private func themeChip(_ title: String) -> some View {

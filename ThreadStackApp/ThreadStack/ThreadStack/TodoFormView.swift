@@ -83,10 +83,8 @@ struct TodoFormView: View {
     @State private var createDescriptionContentLoaded = false
     @State private var hasSnooze = false
     @State private var snoozeDate = Date()
-    @State private var hasDueDate = false
-    @State private var dueDate = Date()
-    @State private var dueReminderEnabled = false
-    @State private var isPrivate = false
+    // Faelligkeit/Erinnerung/Privat: gemeinsamer Baustein `DueAndPrivateSection` (auch im Themen-Formular).
+    @State private var duePrivate = DueAndPrivateValue()
     @State private var detailsExpanded = false
     @State private var loading = false
     @State private var error: String?
@@ -136,9 +134,9 @@ struct TodoFormView: View {
 
     private var detailsSummaryText: String? {
         TodoFormDetailsSummary.summaryText(
-            hasDueDate: hasDueDate, dueDateText: TodoFormDetailsSummary.shortGermanDate(dueDate),
+            hasDueDate: duePrivate.hasDueDate, dueDateText: TodoFormDetailsSummary.shortGermanDate(duePrivate.dueDate),
             hasSnooze: hasSnooze, snoozeDateText: TodoFormDetailsSummary.shortGermanDate(snoozeDate),
-            isPrivate: isPrivate
+            isPrivate: duePrivate.isPrivate
         )
     }
 
@@ -348,27 +346,13 @@ struct TodoFormView: View {
 
     @ViewBuilder
     private var detailsGroupContent: some View {
-        Toggle("📅 Fälligkeitsdatum", isOn: $hasDueDate)
-        if hasDueDate {
-            DatePicker("Fällig am", selection: $dueDate,
-                        displayedComponents: dueReminderEnabled ? [.date, .hourAndMinute] : [.date])
-            Toggle("🔔 Erinnerung", isOn: $dueReminderEnabled)
-            Text(dueReminderEnabled
-                 ? "Erinnert dich per Benachrichtigung zu dieser Uhrzeit."
-                 : "Todos mit Fälligkeit werden zuerst angezeigt — frühestes oben.")
-                .scaledFont(.caption).foregroundStyle(.secondary)
-        }
+        DueAndPrivateSection(value: $duePrivate)
         Toggle("😴 Schlafen bis", isOn: $hasSnooze)
         if hasSnooze {
             DatePicker("Wacht auf am", selection: $snoozeDate, displayedComponents: .date)
             Text("Bis zu diesem Datum ausblenden.")
                 .scaledFont(.caption).foregroundStyle(.secondary)
         }
-        Toggle(isOn: $isPrivate) {
-            Label("Privat", systemImage: "lock")
-        }
-        Text("Nur für dich — lässt sich in der Todos-Liste schnell ausblenden.")
-            .scaledFont(.caption).foregroundStyle(.secondary)
     }
 
     // Wird nur im Bearbeiten-Modus gerendert (siehe Section-Bedingung in
@@ -409,20 +393,13 @@ struct TodoFormView: View {
         guard let t = todo else { return }
         title = t.title
         description = t.description
-        isPrivate = t.isPrivate
+        duePrivate = DueAndPrivateValue(dueString: t.dueDate, isPrivate: t.isPrivate)
         themeIds = Set(state.themeLinks(for: t.id).filter { $0.link.refType == "todo" }.map { $0.theme.id })
         if let s = t.snoozedUntil, !s.isEmpty, let d = parseFlexDate(s) {
             hasSnooze = true; snoozeDate = d
         }
-        if let s = t.dueDate, !s.isEmpty {
-            if s.count > 10, let d = parseFlexDate(s) {
-                hasDueDate = true; dueDate = d; dueReminderEnabled = true
-            } else if let d = Self.parseDate(s) {
-                hasDueDate = true; dueDate = d
-            }
-        }
         detailsExpanded = TodoFormDetailsSummary.isExpandedByDefault(
-            hasDueDate: hasDueDate, hasSnooze: hasSnooze, isPrivate: isPrivate
+            hasDueDate: duePrivate.hasDueDate, hasSnooze: hasSnooze, isPrivate: duePrivate.isPrivate
         )
     }
 
@@ -453,14 +430,25 @@ struct TodoFormView: View {
         return (try? await createDescriptionController.content()) ?? ""
     }
 
+    /// Erinnerung ueber die gemeinsame Quelle (`AppState.reminderCandidate`): plant genau einen
+    /// Kandidaten bzw. storniert, wenn keine Erinnerung (mehr) besteht. Dedupe verknuepfter Items
+    /// laeuft ueber `LinkLogic.notificationKey` im Kandidaten.
+    private func scheduleReminder(base: TodoItem, title: String, snooze: String?, due: String?, isPrivate: Bool) {
+        var item = base
+        item.title = title; item.snoozedUntil = snooze; item.dueDate = due; item.isPrivate = isPrivate
+        if let c = AppState.reminderCandidate(todo: item) {
+            NotificationScheduler.shared.schedule(c)
+        } else {
+            NotificationScheduler.shared.cancel(id: "todo-\(base.id)")
+        }
+    }
+
     private func save() {
         loading = true
         let snooze: String? = hasSnooze ? Self.formatDate(snoozeDate) : nil
-        let due:    String? = hasDueDate
-            ? (dueReminderEnabled ? ISO8601DateFormatter().string(from: dueDate) : Self.formatDate(dueDate))
-            : nil
-        let notificationTitle = title
-        let fireAt: Date? = (hasDueDate && dueReminderEnabled) ? dueDate : nil
+        let due:    String? = duePrivate.dueString
+        let isPrivate = duePrivate.isPrivate
+        let formTitle = title
         Task {
             let descriptionHTML = await resolveDescriptionHTML()
             do {
@@ -474,7 +462,7 @@ struct TodoFormView: View {
                         snoozedUntil: snooze, dueDate: due, isPrivate: isPrivate
                     )
                     savedId = t.id
-                    NotificationScheduler.shared.reschedule(id: "todo-\(t.id)", title: notificationTitle, fireAt: fireAt, isPrivate: isPrivate, notificationTitle: "ThreadStack — Erinnerung")
+                    scheduleReminder(base: t, title: formTitle, snooze: snooze, due: due, isPrivate: isPrivate)
                 case .update(let existingId):
                     // Ein vorheriger Speicherversuch hat das Todo bereits
                     // angelegt (nur der Zwischenstand-Commit ist danach
@@ -485,14 +473,16 @@ struct TodoFormView: View {
                         snoozedUntil: snooze, dueDate: due, isPrivate: isPrivate
                     )
                     savedId = existingId
-                    NotificationScheduler.shared.reschedule(id: "todo-\(existingId)", title: notificationTitle, fireAt: fireAt, isPrivate: isPrivate, notificationTitle: "ThreadStack — Erinnerung")
+                    if let known = state.todos.first(where: { $0.id == existingId }) {
+                        scheduleReminder(base: known, title: formTitle, snooze: snooze, due: due, isPrivate: isPrivate)
+                    }
                 case .create:
                     let created = try await state.createTodoReturning(title: title, description: descriptionHTML,
                                                snoozedUntil: snooze, dueDate: due,
                                                isPrivate: isPrivate)
                     savedId = created.id
                     createdId = created.id
-                    NotificationScheduler.shared.reschedule(id: "todo-\(created.id)", title: notificationTitle, fireAt: fireAt, isPrivate: isPrivate, notificationTitle: "ThreadStack — Erinnerung")
+                    scheduleReminder(base: created, title: formTitle, snooze: snooze, due: due, isPrivate: isPrivate)
                 }
                 // Topic-Zuordnung wird immer (Anlegen UND Bearbeiten) ueber
                 // die Auswahl im Formular gesteuert - ersetzt das fruehere
