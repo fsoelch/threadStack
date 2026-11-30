@@ -2744,7 +2744,7 @@ function checkSnoozeWakeups() {
     const dueAt = new Date(item.snoozedUntil).getTime();
     const key = `${TL().notificationKey(item, kind)}:${item.snoozedUntil}`;
     if (dueAt <= Date.now() && !notified[key]) {
-      const body = (kind === 'todo' && item.isPrivate) ? 'Ein privates Todo ist aufgewacht' : `${label}: ${item.title}`;
+      const body = TL().wakeNotificationBody(item, kind, label);
       new Notification('ThreadStack — aufgewacht', { body });
       notified[key] = true; changed = true;
     }
@@ -2776,6 +2776,7 @@ function openMoveModalForTopic(mid, tid) {
     targets.filter(x => x.type === 'meeting').map(x => `<option value="${escHtml(x.meetingId)}">📅 ${escHtml(x.label)}</option>`).join('');
 
   document.getElementById('move-error').style.display = 'none';
+  updateMovePrivateBox();
   document.getElementById('move-modal').style.display = 'flex';
 }
 
@@ -2797,7 +2798,54 @@ function openMoveModalForTodo(todoId) {
   }
 
   document.getElementById('move-error').style.display = 'none';
+  updateMovePrivateBox({ reset: true });
   document.getElementById('move-modal').style.display = 'flex';
+}
+
+// Privat-Hinweis mit Pflicht-Bestaetigung im Verschieben-Dialog (nur ToDo -> Meeting).
+// Wiederverwendet Text/Box-Stil des Verlinken-Dialogs (TL().privateNotice, .link-private-box);
+// das Element wird per DOM erzeugt (kein zweiter, abweichender Dialog).
+function ensureMovePrivateBox() {
+  let box = document.getElementById('move-private-box');
+  if (box) return box;
+  box = document.createElement('div');
+  box.id = 'move-private-box';
+  box.className = 'link-private-box';
+  box.style.display = 'none';
+  const warn = document.createElement('span'); warn.setAttribute('aria-hidden', 'true'); warn.textContent = '⚠ ';
+  const text = document.createElement('span'); text.id = 'move-private-text';
+  const label = document.createElement('label');
+  const cb = document.createElement('input'); cb.type = 'checkbox'; cb.id = 'move-private-confirm';
+  cb.addEventListener('change', updateMovePrivateBox);
+  const cbText = document.createElement('span'); cbText.id = 'move-private-confirm-label';
+  label.appendChild(cb); label.appendChild(cbText);
+  box.appendChild(warn); box.appendChild(text); box.appendChild(label);
+  const err = document.getElementById('move-error');
+  err.parentNode.insertBefore(box, err);
+  document.getElementById('move-target-select').addEventListener('change', () => updateMovePrivateBox({ reset: true }));
+  return box;
+}
+
+function moveNeedsPrivateConfirm() {
+  if (!moveSrcCtx || moveSrcCtx.type !== 'todo') return false;
+  const t = todos.find(x => x.id === moveSrcCtx.todoId);
+  return TL().needsMovePrivateConfirm(t, 'meeting');
+}
+
+function updateMovePrivateBox(opts) {
+  const box = ensureMovePrivateBox();
+  const cb = document.getElementById('move-private-confirm');
+  const sel = document.getElementById('move-target-select');
+  const need = moveNeedsPrivateConfirm() && !!sel.value;
+  if (opts && opts.reset) cb.checked = false;
+  box.style.display = need ? '' : 'none';
+  if (need) {
+    const label = sel.options[sel.selectedIndex] ? sel.options[sel.selectedIndex].textContent.replace(/^\S+\s/, '') : '';
+    document.getElementById('move-private-text').textContent = TL().privateNotice('todo', label);
+    document.getElementById('move-private-confirm-label').textContent = TL().TEXTS.privateConfirmCheckbox;
+  }
+  const btn = document.getElementById('move-save-btn');
+  if (btn) btn.disabled = need && !cb.checked;
 }
 
 function closeMoveModal() { document.getElementById('move-modal').style.display = 'none'; }
@@ -2832,7 +2880,12 @@ async function saveMoveModal() {
         toast(`Thema nach „${TL().TODOS_LABEL}“ verschoben`);
       }
     } else {
-      const res = await api('POST', `/todos/${moveSrcCtx.todoId}/move`, { targetMeetingId: targetVal });
+      const moveBody = { targetMeetingId: targetVal };
+      if (moveNeedsPrivateConfirm()) {
+        if (!document.getElementById('move-private-confirm').checked) return; // Pflicht-Bestaetigung
+        moveBody.confirmPrivate = true;
+      }
+      const res = await api('POST', `/todos/${moveSrcCtx.todoId}/move`, moveBody);
       await Promise.all([loadMeetings(), loadTodos(), loadThemes(), loadContacts()]);
       closeMoveModal();
       selectedId = res.targetMeetingId;
@@ -2840,10 +2893,21 @@ async function saveMoveModal() {
     }
     render();
   } catch(e) {
-    errEl.textContent = ['ALREADY_PLACED', 'ARCHIVED_READONLY', 'rate_limited'].includes(e.code) ? linkErrorInfo(e, 'link').text : e.message;
+    if (e.code === 'PRIVATE_CONFIRM_REQUIRED') {
+      // Server verlangt Bestaetigung (z.B. veralteter Stand): Hinweis erneut zeigen, Haken zuruecksetzen.
+      if (moveSrcCtx && moveSrcCtx.type === 'todo') {
+        const t = todos.find(x => x.id === moveSrcCtx.todoId);
+        if (t) t.isPrivate = true;
+        updateMovePrivateBox({ reset: true });
+      }
+    }
+    errEl.textContent = ['ALREADY_PLACED', 'ARCHIVED_READONLY', 'rate_limited', 'PRIVATE_CONFIRM_REQUIRED'].includes(e.code) ? linkErrorInfo(e, 'link').text : e.message;
     errEl.style.display = '';
   }
-  finally { setBusy('move-save-btn', false); }
+  finally {
+    setBusy('move-save-btn', false);
+    if (moveSrcCtx && moveSrcCtx.type === 'todo') updateMovePrivateBox();
+  }
 }
 
 // ── Attachments ──────────────────────────────────────────────

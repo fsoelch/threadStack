@@ -430,6 +430,8 @@
     modeLinkedTitle: 'Verkn\u00fcpft anzeigen',
     modeLinkedDescription: 'Ein einziges Item an mehreren Stellen. \u00c4nderungen sind \u00fcberall sichtbar. Erledigen und L\u00f6schen k\u00f6nnen Sie sp\u00e4ter pro Stelle oder \u00fcberall.',
     privateConfirmCheckbox: 'Ja, trotzdem dort anzeigen',
+    privateWakeTopic: 'Ein privates Thema ist aufgewacht',
+    privateWakeTodo: 'Ein privates Todo ist aufgewacht',
     linkSubmit: 'Verlinken',
     linkSubmitHint: 'Bitte Ziel und Art w\u00e4hlen.',
     closeLabel: 'Schlie\u00dfen',
@@ -451,6 +453,21 @@
   function privateNotice(refType, meetingName) {
     return 'Dieses ' + typeWord(refType) + ' ist privat. Im Meeting \u201e' + meetingName +
       '\u201c ist es dann ebenfalls sichtbar (z. B. im Export). M\u00f6chten Sie es trotzdem dort anzeigen?';
+  }
+
+  // Text der Aufwach-Benachrichtigung (Web). Private Eintraege zeigen NIE den
+  // Titel, sondern nur den typabhaengigen Standardtext (Wortlaut wie iOS).
+  // kind 'todo' | 'topic'; label: 'Todo' | 'Thema' (nur fuer nicht-private).
+  function wakeNotificationBody(item, kind, label) {
+    var it = isObj(item) ? item : {};
+    if (it.isPrivate === true) return kind === 'topic' ? TEXTS.privateWakeTopic : TEXTS.privateWakeTodo;
+    return label + ': ' + (it.title == null ? '' : String(it.title));
+  }
+
+  // Verschieben ToDo -> Meeting macht ein privates Element dort sichtbar:
+  // Bestaetigung noetig (spiegelt den Server, POST /todos/:id/move).
+  function needsMovePrivateConfirm(item, targetType) {
+    return isObj(item) && item.isPrivate === true && targetType === 'meeting';
   }
 
   // N = 1 + Anzahl anderer NICHT archivierter Stellen (archivierte zaehlen nie).
@@ -527,6 +544,8 @@
     deleteFinalTitle: deleteFinalTitle,
     sheetInfo: sheetInfo,
     privateNotice: privateNotice,
+    wakeNotificationBody: wakeNotificationBody,
+    needsMovePrivateConfirm: needsMovePrivateConfirm,
     scopeContextLine: scopeContextLine,
     moreChips: moreChips,
     moreChipsAria: moreChipsAria,
