@@ -3,6 +3,8 @@ const { buildExportXml } = require('./xml');
 const { buildExportDocx } = require('./docx');
 const { knowledgeThemeIds, knowledgeRelatedIds } = require('../lib/knowledge-queries');
 const { placeholders } = require('../lib/http');
+const { canonicalRefs } = require('../lib/links/read');
+const { hasLinksSchema } = require('../lib/archive/links-compat');
 
 const VALID_SCOPES = new Set(['knowledge', 'todos', 'both']);
 const VALID_FORMATS = new Set(['docx', 'xml']);
@@ -37,13 +39,38 @@ function collectExportData(db, userId, { scope, includeGraph, openOnly }) {
   if (scope === 'todos' || scope === 'both') {
     const rows = db.prepare(`SELECT * FROM todos WHERE user_id=? ${openOnly ? 'AND done=0' : ''} ORDER BY sort_order, created_at`).all(userId);
     const todoIds = rows.map(t => t.id);
-    const themeRefsByTodo = todoIds.length
-      ? groupBy(db.prepare(
-          `SELECT tl.ref_id as todo_id, tl.theme_id, th.title as theme_title
+    let themeRefsByTodo = new Map();
+    if (todoIds.length) {
+      // Verlinkungskonzept: theme_links haengen am Anker des Items -> Lookup
+      // ueber den kanonischen Ref (Ablage-Status/-Zeile bleibt unveraendert).
+      const canon = hasLinksSchema(db)
+        ? canonicalRefs(db, todoIds.map(id => ({ refType: 'todo', refId: id })))
+        : new Map();
+      const anchorOf = new Map(); // todoId -> { refType, refId }
+      for (const id of todoIds) anchorOf.set(id, canon.get(`todo:${id}`) || { refType: 'todo', refId: id });
+      const byType = { topic: new Set(), todo: new Set() };
+      for (const a of anchorOf.values()) byType[a.refType].add(a.refId);
+      const linkRows = new Map(); // `${refType}:${refId}` -> rows
+      for (const refType of ['todo', 'topic']) {
+        const ids = [...byType[refType]];
+        if (!ids.length) continue;
+        const found = db.prepare(
+          `SELECT tl.ref_id as anchor_id, tl.theme_id, th.title as theme_title
            FROM theme_links tl JOIN themes th ON th.id = tl.theme_id
-           WHERE tl.ref_type='todo' AND tl.ref_id IN (${placeholders(todoIds.length)})`
-        ).all(...todoIds), 'todo_id')
-      : new Map();
+           WHERE tl.ref_type=? AND tl.ref_id IN (${placeholders(ids.length)})`
+        ).all(refType, ...ids);
+        for (const r of found) {
+          const k = `${refType}:${r.anchor_id}`;
+          if (!linkRows.has(k)) linkRows.set(k, []);
+          linkRows.get(k).push({ todo_id: null, theme_id: r.theme_id, theme_title: r.theme_title });
+        }
+      }
+      for (const id of todoIds) {
+        const a = anchorOf.get(id);
+        const list = linkRows.get(`${a.refType}:${a.refId}`);
+        if (list) themeRefsByTodo.set(id, list.map(r => ({ ...r, todo_id: id })));
+      }
+    }
     result.todos = rows.map(t => ({ ...t, themeRefs: themeRefsByTodo.get(t.id) || [] }));
   }
 

@@ -6,6 +6,12 @@ const crypto = require('crypto');
 // Ausschließlich das bestehende Modul nutzen, kein eigenes Prädikat
 // nachformulieren (Wiederverwendungsgebot, CLAUDE.md).
 const archive   = require('../lib/archive');
+// Verlinkungskonzept (B4): Item-Inhalte gehen je KI-Anfrage nur EINMAL an den
+// Provider (canonical-Filter); Schema-Weiche haelt aeltere DBs lauffaehig.
+const { canonicalTopicSql, itemOpenSql } = require('../lib/links/sql');
+const { canonicalRef } = require('../lib/links/read');
+const { hasLinksSchema } = require('../lib/archive/links-compat');
+const { placeholders } = require('../lib/http');
 const cryptoMod = require('./crypto');
 const cost      = require('./cost');
 const usage     = require('./usage');
@@ -38,15 +44,29 @@ async function briefMeeting({ db, userId, settings, encryptionKey, meetingId, co
   });
   const recentResults = topics.filter(t => t.done && t.result).slice(-5);
 
-  // Linked topics: same group_id in OTHER meetings
+  // Verknuepfte Ablagen desselben Items in OTHER (nicht archivierten) Meetings
   const linkedTopics = [];
-  for (const t of openTopics) {
-    if (!t.group_id) continue;
-    const others = db.prepare(
-      `SELECT t.title AS title, m.title AS meeting FROM topics t JOIN meetings m ON m.id=t.meeting_id
-        WHERE t.group_id=? AND t.meeting_id!=? AND ${archive.notArchivedSql('m')}`
-    ).all(t.group_id, meetingId);
-    others.forEach(o => linkedTopics.push(`${o.meeting}: ${o.title}`));
+  if (hasLinksSchema(db)) {
+    // EINE Batch-Query ueber item_id (kein N+1)
+    const itemIds = [...new Set(openTopics.map(t => t.item_id).filter(Boolean))];
+    if (itemIds.length) {
+      const others = db.prepare(
+        `SELECT t.title AS title, m.title AS meeting FROM topics t JOIN meetings m ON m.id=t.meeting_id
+          WHERE t.item_id IN (${placeholders(itemIds.length)}) AND t.meeting_id!=? AND m.user_id=?
+            AND ${archive.notArchivedSql('m')}
+          ORDER BY m.title, t.title`
+      ).all(...itemIds, meetingId, userId);
+      others.forEach(o => linkedTopics.push(`${o.meeting}: ${o.title}`));
+    }
+  } else {
+    for (const t of openTopics) {
+      if (!t.group_id) continue;
+      const others = db.prepare(
+        `SELECT t.title AS title, m.title AS meeting FROM topics t JOIN meetings m ON m.id=t.meeting_id
+          WHERE t.group_id=? AND t.meeting_id!=? AND ${archive.notArchivedSql('m')}`
+      ).all(t.group_id, meetingId);
+      others.forEach(o => linkedTopics.push(`${o.meeting}: ${o.title}`));
+    }
   }
 
   const tpl = loadPrompt('brief');
@@ -317,20 +337,22 @@ async function suggestThemes({ db, userId, settings, encryptionKey, refType, ref
 
 // ── Feature: Weekly Digest (W-AI06, Phase 3) ─────────────────
 function gatherWeeklyStats(db, userId) {
+  const linked = hasLinksSchema(db);
+  const canon = linked ? ` AND ${canonicalTopicSql('t')}` : '';
   const now = new Date();
   const sinceIso = new Date(now.getTime() - 7 * 24 * 60 * 60 * 1000).toISOString();
 
   const done = db.prepare(
     `SELECT t.title, t.result, t.result_date, m.title AS meeting
        FROM topics t JOIN meetings m ON m.id=t.meeting_id
-      WHERE m.user_id=? AND t.done=1 AND t.result_date >= ? AND ${archive.notArchivedSql('m')}
+      WHERE m.user_id=? AND t.done=1 AND t.result_date >= ? AND ${archive.notArchivedSql('m')}${canon}
       ORDER BY t.result_date DESC LIMIT 30`
   ).all(userId, sinceIso.slice(0, 10));
 
   const fresh = db.prepare(
     `SELECT t.title, m.title AS meeting
        FROM topics t JOIN meetings m ON m.id=t.meeting_id
-      WHERE m.user_id=? AND t.created_at >= ? AND ${archive.notArchivedSql('m')}
+      WHERE m.user_id=? AND t.created_at >= ? AND ${archive.notArchivedSql('m')}${canon}
       ORDER BY t.created_at DESC LIMIT 30`
   ).all(userId, sinceIso);
 
@@ -437,11 +459,18 @@ async function crossMeetingInsight({ db, userId, settings, encryptionKey, meetin
     return { artifact_id: null, content: { matches: [] }, cost_cents: 0 };
   }
 
+  // Verlinkte Items: jedes Item nur einmal (kanonische Ablage) und nicht
+  // gegen sich selbst (Item, das auch in diesem Meeting liegt) vergleichen.
+  const linked = hasLinksSchema(db);
+  const otherOpen  = linked ? itemOpenSql('t', 'topic') : 't.done=0';
+  const otherCanon = linked
+    ? ` AND ${canonicalTopicSql('t')} AND (t.item_id IS NULL OR t.item_id NOT IN (SELECT x.item_id FROM topics x WHERE x.meeting_id=? AND x.item_id IS NOT NULL))`
+    : '';
   const otherTopics = db.prepare(
     `SELECT t.id, t.title, t.description, m.title AS meeting
        FROM topics t JOIN meetings m ON m.id=t.meeting_id
-      WHERE m.user_id=? AND t.meeting_id!=? AND t.done=0 AND ${archive.notArchivedSql('m')} LIMIT 100`
-  ).all(userId, meetingId);
+      WHERE m.user_id=? AND t.meeting_id!=? AND ${otherOpen} AND ${archive.notArchivedSql('m')}${otherCanon} LIMIT 100`
+  ).all(...(linked ? [userId, meetingId, meetingId] : [userId, meetingId]));
   if (otherTopics.length === 0) {
     return { artifact_id: null, content: { matches: [] }, cost_cents: 0 };
   }
@@ -502,6 +531,9 @@ function deleteCrossMeeting(db, userId, artifactId) {
 // ── Feature: Drift-Detection (W-AI08, Phase 3) ───────────────
 // Pure DB-Query, no AI call.
 function driftDetection(db, userId, driftDays = 21) {
+  const linked = hasLinksSchema(db);
+  const openSql  = linked ? itemOpenSql('t', 'topic') : 't.done=0';
+  const canonSql = linked ? `AND ${canonicalTopicSql('t')}` : '';
   const now = Date.now();
   const cutoffIso = new Date(now - driftDays * 24 * 60 * 60 * 1000).toISOString();
 
@@ -513,7 +545,8 @@ function driftDetection(db, userId, driftDays = 21) {
       FROM topics t
       JOIN meetings m ON m.id=t.meeting_id
      WHERE m.user_id=?
-       AND t.done=0
+       AND ${openSql}
+       ${canonSql}
        AND t.created_at < ?
        AND (t.updated_at = '' OR t.updated_at < ?)
        AND (t.snoozed_until IS NULL OR t.snoozed_until = '' OR t.snoozed_until < ?)
@@ -795,11 +828,16 @@ function applyCapture(db, userId, meetingId, apply) {
       // Nutzer einen theme_link auf ein fremdes Topic/Todo/Contact anlegen.
       // Analog zu server.js::ownsRef().
       if (!ownsRefForCapture(db, userId, l.ref_type, l.ref_id)) continue;
+      // Verknuepftes Item: theme_links haengen am Anker (canonicalRef).
+      let target = { refType: l.ref_type, refId: l.ref_id };
+      if ((l.ref_type === 'topic' || l.ref_type === 'todo') && hasLinksSchema(db)) {
+        target = canonicalRef(db, target);
+      }
       try {
         const id = uid();
         db.prepare(
           'INSERT INTO theme_links(id,theme_id,ref_type,ref_id,created_at) VALUES (?,?,?,?,?)'
-        ).run(id, l.theme_id, l.ref_type, l.ref_id, new Date().toISOString());
+        ).run(id, l.theme_id, target.refType, target.refId, new Date().toISOString());
         created.theme_links.push(id);
       } catch (_) { /* duplicate is fine */ }
     }
