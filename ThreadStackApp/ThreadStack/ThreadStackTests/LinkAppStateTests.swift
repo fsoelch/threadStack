@@ -526,6 +526,16 @@ struct LinkScopeTests {
         #expect(sorted.map(\.refId) == ["cur", "td", "x", "y", "arch"])
     }
 
+    @Test func deleteTopicOldServerReloadsMeetings() async throws {
+        let log = ReqLog()
+        let s = try await stateWithTodos(caps: capsOld, log: log) { _ in (200, mockJSONData(["ok": true])) }
+        try await s.deleteTopic(meetingId: "m1", id: "t1")
+        let del = log.calls("DELETE", "/meetings/m1/topics/t1")
+        #expect(del.count == 1 && del[0].query.isEmpty)
+        #expect(log.calls("GET", "/meetings").count == 1)
+        #expect(log.calls("GET", "/todos").isEmpty)
+    }
+
     @Test func deleteTopicHereAppliesRemainingAndRemovesLocally() async throws {
         let log = ReqLog()
         let remaining = linkInfoJSON(placements: [pl("d1", .todos, current: true)], id: nil)
@@ -749,7 +759,8 @@ struct LinkNotificationBodyTests {
 
 // MARK: - Erinnerungs-Planung (eine Logik), Restore ueber Login, Benachrichtigungen
 
-/// Letzter bekannter Zustand je Notification-ID (geplant/storniert), thread-sicher.
+/// Letzter bekannter Zustand je Notification-ID (geplant/storniert). Gemeinsam genutzt (Singleton-Observer):
+/// Tests MUESSEN eindeutige IDs verwenden (z.B. mit UUID), sonst stoeren sich parallele Tests.
 @MainActor
 private final class NotifLog {
     static let shared = NotifLog()

@@ -974,16 +974,23 @@ final class AppState: ObservableObject {
         let path = "/meetings/\(meetingId)/topics/\(id)" + scopeQuery(scope)
         let result = try await linkMutation(.delete, "DELETE", path, body: nil, as: LinkDeleteResult.self)
         NotificationScheduler.shared.cancel(id: "topic-\(meetingId)-\(id)")
-        for mi in meetings.indices { meetings[mi].topics.removeAll { $0.id == id } }
-        try await finishScopedDelete(result, scope: scope)
+        if supportsLinking {
+            for mi in meetings.indices { meetings[mi].topics.removeAll { $0.id == id } }
+            await finishScopedDelete(result, scope: scope)
+        } else {
+            // Alter Server: Bestandspfad (Meetings neu laden, Overlay der lokalen Eintraege).
+            let fresh: [Meeting] = try await request("GET", "/meetings")
+            meetings = overlaid(meetings: fresh)
+        }
     }
 
     /// Gemeinsamer Abschluss von `deleteTopic`/`deleteTodo` nach erfolgreichem DELETE: `everywhere` bzw.
     /// vollstaendig geloeschtes Item -> Neuladen; sonst `remaining.linkInfo` auf die uebrige Ablage anwenden.
-    private func finishScopedDelete(_ result: LinkDeleteResult?, scope: LinkScope) async throws {
+    /// Ladefehler nach erfolgreichem Loeschen werden nicht geworfen (konsistent zu Verlinken/Erledigen).
+    private func finishScopedDelete(_ result: LinkDeleteResult?, scope: LinkScope) async {
         guard supportsLinking else { return }
         if scope == .everywhere || result?.itemDeleted == true {
-            try await reloadMeetingsAndTodos()
+            await reloadAfterLinkChange()
             return
         }
         if let r = result?.remaining, let li = r.linkInfo {
@@ -1171,7 +1178,7 @@ final class AppState: ObservableObject {
                                             as: LinkDeleteResult.self)
         todos.removeAll { $0.id == id }
         NotificationScheduler.shared.cancel(id: "todo-\(id)")
-        try await finishScopedDelete(result, scope: scope)
+        await finishScopedDelete(result, scope: scope)
     }
 
     // MARK: - Verlinkungskonzept (Paket I2)
@@ -1308,7 +1315,7 @@ final class AppState: ObservableObject {
         }
     }
 
-    nonisolated static func relinked(_ info: LinkInfo, currentType: LinkRefType, currentId: String) -> LinkInfo {
+    static func relinked(_ info: LinkInfo, currentType: LinkRefType, currentId: String) -> LinkInfo {
         var out = info
         out.placements = LinkLogic.sortedPlacements(info.placements.map { p in
             var q = p

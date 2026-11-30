@@ -30,10 +30,10 @@ nonisolated struct NotificationPlan: Equatable {
 @MainActor
 final class NotificationScheduler {
     static let shared = NotificationScheduler()
-    /// Ueberschrift fuer "Schlafen bis" (Wecker) bzw. Faelligkeits-Erinnerung.
     /// Test-Seam: wird bei jedem Planen (`true`) bzw. Stornieren (`false`) einer ID aufgerufen. In Produktion nil
     /// (das echte Notification Center ist im Testlauf ohne Berechtigung nicht beobachtbar).
     var observer: ((_ id: String, _ scheduled: Bool) -> Void)?
+    /// Ueberschrift fuer "Schlafen bis" (Wecker) bzw. Faelligkeits-Erinnerung.
     nonisolated static let wakeTitle = "ThreadStack — aufgewacht"
     nonisolated static let reminderTitle = "ThreadStack — Erinnerung"
     private init() {}
