@@ -13,12 +13,12 @@ const MAX_COORDINATE = 100000;
  * @param {object} ctx
  */
 module.exports = function graphRoutes(app, ctx) {
-  const { db, requireAuth, uid, ownsRef, themeDescendantIds, fail, htmlToText, apiBase = '/api' } = ctx;
+  const { db, requireAuth, uid, ownsRef, themeDescendantIds, fail, htmlToText, apiBase = '/api', itemLevel = false } = ctx;
 
   // ── GET /api/graph — der einzige Ladevorgang für den gesamten Graphen ──
   app.get(`${apiBase}/graph`, requireAuth, (req, res) => {
     const userId = uid(req);
-    res.json(queries.loadGraph(db, userId, { htmlToText }));
+    res.json(queries.loadGraph(db, userId, { htmlToText, itemLevel: itemLevel === true }));
   });
 
   // ── POST /api/graph/edges — Kante anlegen (Story B6) ──

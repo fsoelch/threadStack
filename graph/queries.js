@@ -7,6 +7,10 @@ const { NODE_TYPES, EDGE_KINDS, compatibilityList } = require('./schema');
 // Anders als im KI-Modul werden Topic-Knoten HIER NICHT gefiltert - das ist
 // eine bewusste Architekturentscheidung (Wissensmanagement-Zweck des Graphen).
 const archive = require('../lib/archive');
+// Verlinkungskonzept (B4): `done` von todo/topic-Knoten ist Item-Ebene
+// ("insgesamt erledigt"). Knoten entstehen ohnehin nur fuer den Anker
+// (theme_links haengen am Anker-Ref).
+const { itemOpenSql } = require('../lib/links/sql');
 
 // Harte Obergrenze für die Anzahl der im Graphen zurückgegebenen Knoten.
 // Darüber wird deterministisch abgeschnitten (Priorität: themes, dann
@@ -27,7 +31,10 @@ function nodeKey(type, id) {
 // Wissensseiten, verlinkte Todos/Topics/Contacts, Knowledge<->Theme- und
 // Knowledge<->Knowledge-Verweise). Eigentümerschaft wird für jede Zeile per
 // Join erzwungen (kein Vertrauen in theme_links/knowledge_*_links allein).
-function fetchGraphRows(db, userId) {
+function fetchGraphRows(db, userId, { itemLevel = false } = {}) {
+  const linked = itemLevel === true;
+  const todoDone  = linked ? `(CASE WHEN ${itemOpenSql('td', 'todo')} THEN 0 ELSE 1 END)` : 'td.done';
+  const topicDone = linked ? `(CASE WHEN ${itemOpenSql('tp', 'topic')} THEN 0 ELSE 1 END)` : 'tp.done';
   // 1) Alle Themes (Topics) des Nutzers.
   const themes = db.prepare(
     'SELECT id, title, description, parent_id, created_at FROM themes WHERE user_id=? ORDER BY created_at'
@@ -42,7 +49,7 @@ function fetchGraphRows(db, userId) {
   //    EIGENEN Theme existiert. Eigentümerschaft von Objekt UND Theme wird
   //    per Join erzwungen (kein Vertrauen in theme_links allein).
   const todoLinkRows = db.prepare(`
-    SELECT td.id, td.title, td.done, td.due_date, td.created_at,
+    SELECT td.id, td.title, ${todoDone} AS done, td.due_date, td.created_at,
            tl.id AS link_id, tl.theme_id AS link_theme_id
     FROM todos td
     JOIN theme_links tl ON tl.ref_type='todo' AND tl.ref_id=td.id
@@ -51,7 +58,7 @@ function fetchGraphRows(db, userId) {
   `).all(userId, userId);
 
   const topicLinkRows = db.prepare(`
-    SELECT tp.id, tp.title, tp.done, tp.created_at, m.id AS meeting_id, m.title AS meeting_title,
+    SELECT tp.id, tp.title, ${topicDone} AS done, tp.created_at, m.id AS meeting_id, m.title AS meeting_title,
            tl.id AS link_id, tl.theme_id AS link_theme_id
     FROM topics tp
     JOIN meetings m ON m.id=tp.meeting_id
@@ -304,9 +311,9 @@ function loadAndSyncPositions(db, userId, livingKeys) {
 // Orchestriert den gesamten Ladevorgang für GET /api/graph in einer
 // Transaktion: Rohdaten laden -> Knoten/Kanten bauen -> Truncation ->
 // Positionen laden+Sweep -> finale Antwortform.
-function loadGraph(db, userId, { htmlToText }) {
+function loadGraph(db, userId, { htmlToText, itemLevel = false }) {
   return db.transaction(() => {
-    const rows = fetchGraphRows(db, userId);
+    const rows = fetchGraphRows(db, userId, { itemLevel });
     const { nodesByKey, edges, livingKeys } = buildNodesAndEdges(rows, { htmlToText });
     const { kept, keptEdges, truncated } = truncateGraph(nodesByKey, edges);
     const positionByKey = loadAndSyncPositions(db, userId, livingKeys);
