@@ -57,9 +57,17 @@ struct MomentumCompletionResult: Codable, Equatable {
 /// `momentum` ist optional und wird beim `decodeIfPresent`-Standardverhalten
 /// synthetisierter `Decodable`-Structs automatisch zu `nil`, wenn der Server
 /// (oder ein Alt-Client-Testfixture ohne dieses Feature) es nicht mitschickt.
+///
+/// Verlinkungskonzept (I2): zusaetzlich `linkInfo` der adressierten Ablage (nach der Aenderung);
+/// fehlt bei altem Server -> nil.
 struct CompleteMutationResponse: Codable {
     let ok: Bool?
     let momentum: MomentumCompletionResult?
+    let linkInfo: LinkInfo?
+
+    init(ok: Bool?, momentum: MomentumCompletionResult?, linkInfo: LinkInfo? = nil) {
+        self.ok = ok; self.momentum = momentum; self.linkInfo = linkInfo
+    }
 }
 
 /// Reine UI-Warteschlangen-Nachricht für den Erledigt-Moment-/Meilenstein-
