@@ -10,6 +10,8 @@ struct NotificationCandidate: Equatable {
     let title: String
     let isPrivate: Bool
     let fireAt: Date
+    /// true fuer Themen (neutraler Text "privates Thema"), false fuer ToDos.
+    var isTopic: Bool = false
     /// Ueberschrift der Systembenachrichtigung (Wecker vs. Faelligkeits-Erinnerung).
     var notificationTitle: String = "ThreadStack — aufgewacht"
 }
@@ -50,7 +52,7 @@ final class NotificationScheduler {
     /// statt des Todo-/Themen-Titels (Vorschau auf Sperrbildschirm/geteiltem Gerät).
     /// `notificationTitle`: Überschrift der Systembenachrichtigung — Aufrufer
     /// passen sie an den Auslöser an (z. B. Fälligkeits-Erinnerung vs. Snooze-Wecker).
-    func reschedule(id: String, title: String, fireAt: Date?, isPrivate: Bool = false,
+    func reschedule(id: String, title: String, fireAt: Date?, isPrivate: Bool = false, isTopic: Bool = false,
                      notificationTitle: String = "ThreadStack — aufgewacht") {
         let center = UNUserNotificationCenter.current()
         center.removePendingNotificationRequests(withIdentifiers: [id])
@@ -58,7 +60,7 @@ final class NotificationScheduler {
         requestPermissionIfNeeded()
         let content = UNMutableNotificationContent()
         content.title = notificationTitle
-        content.body = isPrivate ? "Ein privates Todo ist fällig" : title
+        content.body = Self.body(title: title, isPrivate: isPrivate, isTopic: isTopic)
         content.sound = .default
         let comps = Calendar.current.dateComponents([.year, .month, .day, .hour, .minute, .second], from: fireAt)
         let trigger = UNCalendarNotificationTrigger(dateMatching: comps, repeats: false)
@@ -86,9 +88,15 @@ final class NotificationScheduler {
     func apply(_ plan: NotificationPlan) {
         for id in plan.cancel { cancel(id: id) }
         for c in plan.schedule {
-            reschedule(id: c.notificationId, title: c.title, fireAt: c.fireAt, isPrivate: c.isPrivate,
+            reschedule(id: c.notificationId, title: c.title, fireAt: c.fireAt, isPrivate: c.isPrivate, isTopic: c.isTopic,
                        notificationTitle: c.notificationTitle)
         }
+    }
+
+    /// Inhaltsloser Text fuer private Eintraege, passend zum Typ.
+    nonisolated static func body(title: String, isPrivate: Bool, isTopic: Bool) -> String {
+        guard isPrivate else { return title }
+        return isTopic ? "Ein privates Thema ist fällig" : "Ein privates Todo ist fällig"
     }
 
     func cancel(id: String) {

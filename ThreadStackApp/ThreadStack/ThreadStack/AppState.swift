@@ -187,6 +187,33 @@ final class AppState: ObservableObject {
     /// Verlinkungskonzept (I2): Server meldet `linking` in GET /sync/capabilities. Nur im Speicher;
     /// Standard false (alter Server / noch nicht ermittelt) = keine scope-Parameter, Verlinken-Aktionen aus.
     @Published private(set) var linkingSupported = false
+    /// Letzter bekannter Capability-Wert, an Server-URL + Nutzer gebunden (Story 12: Kaltstart offline).
+    /// Enthaelt nur Server-URL-Normalisierung, Nutzer-ID und ein Flag; wird beim Logout geloescht.
+    /// Test-Seam: eigener Speicher je Test.
+    var linkingCapabilityDefaults: UserDefaults = .standard
+    private static let linkingCapabilityKey = "linkingCapability.v1"
+    private var linkingCapabilityScope: String? {
+        guard let uid = currentUser?.id else { return nil }
+        return OfflineScope.normalize(serverURL: serverURL) + "|" + uid
+    }
+    /// Uebernimmt den gespeicherten Wert, falls er zu Server und Nutzer passt (sonst false).
+    func restoreLinkingCapability() {
+        guard let scope = linkingCapabilityScope,
+              let stored = linkingCapabilityDefaults.dictionary(forKey: Self.linkingCapabilityKey),
+              stored["scope"] as? String == scope, let v = stored["supported"] as? Bool else {
+            linkingSupported = false
+            return
+        }
+        linkingSupported = v
+    }
+    private func persistLinkingCapability() {
+        guard let scope = linkingCapabilityScope else { return }
+        linkingCapabilityDefaults.set(["scope": scope, "supported": linkingSupported], forKey: Self.linkingCapabilityKey)
+    }
+    private func clearLinkingCapability() {
+        linkingCapabilityDefaults.removeObject(forKey: Self.linkingCapabilityKey)
+        linkingSupported = false
+    }
     var supportsLinking: Bool { linkingSupported }
     /// Nur im Speicher (nie persistiert): Zugangsdaten nach lokalem Biometrie-Nachweis, solange offline
     /// gestartet wurde. Geloescht bei Anmeldung, Logout und Wechsel in den Hintergrund.
@@ -470,6 +497,7 @@ final class AppState: ObservableObject {
             }
         }
         currentUser = user
+        restoreLinkingCapability()
         offlineUnlockCredentials = nil
         loginNotice = nil
         beforeActivation()
@@ -526,6 +554,7 @@ final class AppState: ObservableObject {
         // ankam (offline/Fehler) - sonst uebernaehme bootstrap() die Sitzung ohne Passwort/Biometrie.
         clearLocalSessionCookies()
         currentUser = nil; meetings = []; todos = []; themes = []; knowledgePages = []; contacts = []
+        clearLinkingCapability()
         contactCategories = []
         stackFrames = []; stackDepth = 0
         driftIds = []; cmiByMeeting = [:]
@@ -610,6 +639,7 @@ final class AppState: ObservableObject {
     private func enterOffline(marker: OfflineSessionMarker) -> Bool {
         guard let offline, (try? offline.enterOffline(marker: marker)) == true else { return false }
         currentUser = marker.user
+        restoreLinkingCapability()
         return true
     }
 
@@ -882,7 +912,8 @@ final class AppState: ObservableObject {
                      isTodo: Bool = false, snoozedUntil: String? = nil,
                      dueDate: String? = nil, isPrivate: Bool? = nil) async throws -> Topic {
         let payload = PendingTopicPayload(meetingId: meetingId, title: title, descriptionHTML: description,
-                                          isTodo: isTodo, snoozedUntil: snoozedUntil)
+                                          isTodo: isTodo, snoozedUntil: snoozedUntil,
+                                          dueDate: dueDate, isPrivate: isPrivate)
         var body: [String: Any] = ["title": title, "description": description, "isTodo": isTodo]
         if let s = snoozedUntil { body["snoozedUntil"] = s }
         if let dueDate { body["dueDate"] = dueDate }
@@ -906,7 +937,8 @@ final class AppState: ObservableObject {
         let target = try localTarget(refType: "topic", id: id)
         if let offline = target.local {
             let p = PendingTopicPayload(meetingId: meetingId, title: title, descriptionHTML: description,
-                                        isTodo: isTodo, snoozedUntil: snoozedUntil)
+                                        isTodo: isTodo, snoozedUntil: snoozedUntil,
+                                        dueDate: dueDate, isPrivate: isPrivate)
             try OfflineLocalValidation.validate(p)
             try updateLocalEntity(offline, entityId: id, payload: .topic(p))
             return
@@ -1299,10 +1331,11 @@ final class AppState: ObservableObject {
     func refreshLinkingCapability() async {
         guard currentUser != nil, !(offlineStatus?.isOffline ?? false) else { return }
         guard let (data, http) = try? await performRequest("GET", "/sync/capabilities", timeout: 15) else { return }
-        if http.statusCode == 404 { linkingSupported = false; return }
+        if http.statusCode == 404 { linkingSupported = false; persistLinkingCapability(); return }
         guard http.statusCode == 200,
               let obj = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] else { return }
         linkingSupported = OfflineSyncAPI.linkingSupport(in: obj)
+        persistLinkingCapability()
     }
 
     func moveTodo(id: String, targetMeetingId: String) async throws {
@@ -2359,7 +2392,7 @@ final class AppState: ObservableObject {
             candidates.append(NotificationCandidate(
                 notificationId: "todo-\(t.id)",
                 key: LinkLogic.notificationKey(linkInfo: t.linkInfo, refType: .todo, refId: t.id),
-                title: t.title, isPrivate: t.isPrivate, fireAt: d, notificationTitle: ttl))
+                title: t.title, isPrivate: t.isPrivate, fireAt: d, isTopic: false, notificationTitle: ttl))
         }
         for m in meetings {
             for t in m.topics {
@@ -2367,7 +2400,7 @@ final class AppState: ObservableObject {
                 candidates.append(NotificationCandidate(
                     notificationId: "topic-\(m.id)-\(t.id)",
                     key: LinkLogic.notificationKey(linkInfo: t.linkInfo, refType: .topic, refId: t.id),
-                    title: t.title, isPrivate: t.isPrivate, fireAt: d, notificationTitle: ttl))
+                    title: t.title, isPrivate: t.isPrivate, fireAt: d, isTopic: true, notificationTitle: ttl))
             }
         }
         NotificationScheduler.shared.apply(NotificationScheduler.plan(candidates))

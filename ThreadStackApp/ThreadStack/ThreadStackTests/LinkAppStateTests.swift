@@ -576,3 +576,130 @@ struct LinkTopicFieldsTests {
         #expect(AppState.reminderFire(snoozedUntil: nil, dueDate: nil, done: false) == nil)
     }
 }
+
+// MARK: - Outbox-Felder, Capability-Persistenz, Benachrichtigungstext
+
+private final class BodyBox: @unchecked Sendable {
+    private let lock = NSLock()
+    private var bodies: [(String, [String: Any])] = []
+    func add(_ m: String, _ b: [String: Any]?) { lock.lock(); bodies.append((m, b ?? [:])); lock.unlock() }
+    func last(_ m: String) -> [String: Any]? { lock.lock(); defer { lock.unlock() }; return bodies.last { $0.0 == m }?.1 }
+}
+
+struct LinkOutboxFieldsTests {
+    @Test func oldStoredPayloadWithoutNewFieldsStillDecodes() throws {
+        let old = #"{"meetingId":"m1","title":"T","descriptionHTML":"","isTodo":false}"#
+        let p = try JSONDecoder().decode(PendingTopicPayload.self, from: Data(old.utf8))
+        #expect(p.dueDate == nil && p.isPrivate == nil)
+        let full = PendingTopicPayload(meetingId: "m1", title: "T", descriptionHTML: "", isTodo: false,
+                                       snoozedUntil: nil, dueDate: "2026-12-01", isPrivate: true)
+        let back = try JSONDecoder().decode(PendingTopicPayload.self, from: JSONEncoder().encode(full))
+        #expect(back == full)
+    }
+
+    @Test func localTopicCarriesFields() {
+        let p = PendingTopicPayload(meetingId: "m1", title: "T", descriptionHTML: "", isTodo: false,
+                                    snoozedUntil: nil, dueDate: "2026-12-01", isPrivate: true)
+        let c = PendingChange(id: UUID(), seq: 1, clientToken: "tok", capturedAt: Date(), payload: .topic(p),
+                              state: .pending, revision: 0, followUp: .none, isTombstone: false,
+                              attemptCount: 0, lastAttemptAt: nil, acknowledgedObject: nil)
+        let t = c.localTopic()
+        #expect(t?.dueDate == "2026-12-01")
+        #expect(t?.isPrivate == true)
+    }
+
+    @Test func syncApiSendsFieldsOnlyWhenSet() async {
+        let box = BodyBox()
+        let http = OfflineHTTPOperations(
+            send: { method, _, body, _ in
+                box.add(method, body)
+                let url = URL(string: "https://x.invalid")!
+                return (Data(), HTTPURLResponse(url: url, statusCode: 500, httpVersion: nil, headerFields: nil)!)
+            },
+            progressEntriesPath: { _, _ in "" })
+        let api = OfflineSyncAPI(http: http)
+        let withFields = PendingTopicPayload(meetingId: "m1", title: "T", descriptionHTML: "", isTodo: false,
+                                             snoozedUntil: nil, dueDate: "2026-12-01", isPrivate: true)
+        _ = await api.createTopic(withFields, clientToken: "tok", capturedAt: Date())
+        #expect(box.last("POST")?["dueDate"] as? String == "2026-12-01")
+        #expect(box.last("POST")?["isPrivate"] as? Bool == true)
+        _ = await api.updateTopic(meetingId: "m1", serverId: "t1", withFields)
+        #expect(box.last("PUT")?["dueDate"] as? String == "2026-12-01")
+        let plain = PendingTopicPayload(meetingId: "m1", title: "T", descriptionHTML: "", isTodo: false, snoozedUntil: nil)
+        _ = await api.updateTopic(meetingId: "m1", serverId: "t1", plain)
+        #expect(box.last("PUT")?["dueDate"] == nil && box.last("PUT")?["isPrivate"] == nil)
+    }
+}
+
+@MainActor
+struct LinkCapabilityPersistenceTests {
+    private func defaults() -> UserDefaults { UserDefaults(suiteName: "link-cap-test-\(UUID().uuidString)")! }
+    private func user(_ id: String) -> AppUser { AppUser(id: id, username: "x", role: "user") }
+
+    /// Eigener Mock-Host je State (Requests gehen dorthin); `restore(_:asURL:)` simuliert andere/gleiche Server-URL.
+    private func fresh(_ d: UserDefaults, userId: String, caps: [String: Any]? = capsNew) -> AppState {
+        let s = makeState(caps: caps, log: ReqLog()) { _ in (200, mockJSONData(["ok": true])) }
+        s.linkingCapabilityDefaults = d
+        s.currentUser = user(userId)
+        return s
+    }
+
+    private func restore(_ s: AppState, asURL url: String) {
+        let own = s.serverURL
+        s.serverURL = url
+        s.restoreLinkingCapability()
+        s.serverURL = own
+    }
+
+    @Test func persistedValueIsRestoredForSameServerAndUser() async {
+        let d = defaults()
+        let s = fresh(d, userId: "u1")
+        await s.refreshLinkingCapability()
+        #expect(s.supportsLinking)
+        let s2 = fresh(d, userId: "u1", caps: capsOld)
+        #expect(s2.supportsLinking == false)
+        restore(s2, asURL: s.serverURL + "/")   // Normalisierung (Slash)
+        #expect(s2.supportsLinking)
+    }
+
+    @Test func notRestoredForOtherUserOrServer() async {
+        let d = defaults()
+        let s = fresh(d, userId: "u1")
+        await s.refreshLinkingCapability()
+        let otherUser = fresh(d, userId: "u2")
+        restore(otherUser, asURL: s.serverURL)
+        #expect(otherUser.supportsLinking == false)
+        let otherServer = fresh(d, userId: "u1")
+        otherServer.restoreLinkingCapability()   // eigene (andere) Server-URL
+        #expect(otherServer.supportsLinking == false)
+    }
+
+    @Test func onlineRefreshOverridesStoredValue() async {
+        let d = defaults()
+        let s = fresh(d, userId: "u1")
+        await s.refreshLinkingCapability()
+        let old = fresh(d, userId: "u1", caps: capsOld)
+        restore(old, asURL: s.serverURL)
+        #expect(old.supportsLinking)
+        await old.refreshLinkingCapability()
+        #expect(old.supportsLinking == false)
+    }
+
+    @Test func logoutClearsStoredValue() async throws {
+        let d = defaults()
+        let s = fresh(d, userId: "u1")
+        await s.refreshLinkingCapability()
+        #expect(d.dictionary(forKey: "linkingCapability.v1") != nil)
+        try await s.logout()
+        #expect(s.supportsLinking == false)
+        #expect(d.dictionary(forKey: "linkingCapability.v1") == nil)
+    }
+}
+
+struct LinkNotificationBodyTests {
+    @Test func privateTextMatchesType() {
+        #expect(NotificationScheduler.body(title: "X", isPrivate: true, isTopic: true) == "Ein privates Thema ist fällig")
+        #expect(NotificationScheduler.body(title: "X", isPrivate: true, isTopic: false) == "Ein privates Todo ist fällig")
+        #expect(NotificationScheduler.body(title: "X", isPrivate: false, isTopic: true) == "X")
+    }
+}
