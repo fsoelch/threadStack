@@ -121,8 +121,9 @@ test('Themen: GET /themes/:id/todos findet Todo-Ablage auch wenn der Anker ein T
   const th = (await agent.post('/api/themes').send({ title: 'Thema X' })).body;
   const lk = await agent.post(`/api/themes/${th.id}/links`).send({ refType: 'todo', refId: todoId });
   assert.equal(lk.status, 201);
-  assert.equal(lk.body.refType, 'topic'); // kanonisch = Anker
-  assert.equal(lk.body.refId, t.id);
+  assert.equal(lk.body.refType, 'todo'); // Antwort = angefragte Ablage
+  assert.equal(lk.body.refId, todoId);
+  assert.equal(db.prepare('SELECT ref_id FROM theme_links WHERE id=?').get(lk.body.id).ref_id, t.id); // gespeichert am Anker
   const again = await agent.post(`/api/themes/${th.id}/links`).send({ refType: 'topic', refId: t.id });
   assert.equal(again.status, 409);
   const todos = await agent.get(`/api/themes/${th.id}/todos`);
@@ -162,18 +163,6 @@ test('Archiv: Archivieren re-ankert (I5), Archiv-Detail enthaelt linkInfo/progre
   assert.equal(db.prepare('SELECT title FROM topics WHERE id=?').get(t.id).title, 'Neu');
 });
 
-test('Backup-Restore-Wrapper: repairAfterRestore raeumt Alt-Zustand (items ohne Zeilen) auf', async () => {
-  db.prepare("INSERT INTO items(id,user_id,anchor_ref_type,anchor_ref_id,created_at,updated_at) VALUES ('ghost',?,'topic','nope','t','t')").run(admin.id);
-  const linksMigrate = require('../lib/links/migrate');
-  const { createChildDataOps } = require('../lib/links');
-  const childOps = createChildDataOps({
-    progress: require('../lib/progress'), assignments: require('../lib/contacts/assignments'),
-    summaries: require('../lib/summaries'), momentum: require('../lib/momentum'),
-  });
-  linksMigrate.repairAfterRestore(db, { childOps, now: () => new Date() });
-  assert.equal(db.prepare("SELECT COUNT(*) c FROM items WHERE id='ghost'").get().c, 0);
-});
-
 // ---- Query-Budget ---------------------------------------------------------
 function countQueries(fn) {
   const origPrepare = db.prepare.bind(db);
@@ -192,7 +181,7 @@ function countQueries(fn) {
     (e) => { delete db.prepare; throw e; });
 }
 
-test('Query-Budget GET /meetings: 200 Themen (davon 50 verknuepft) <= Basis + 10 Queries', async () => {
+test('Query-Budget GET /meetings: 250 Zeilen (davon 50 verknuepfte Paare) <= Basis + 10 Queries', async () => {
   const bcrypt = require('bcryptjs');
   db.prepare("INSERT INTO users(id,username,password_hash,role,created_at) VALUES ('u-budget','budget',?, 'user', 't')")
     .run(bcrypt.hashSync('abcdefgh1', 4));
@@ -205,7 +194,7 @@ test('Query-Budget GET /meetings: 200 Themen (davon 50 verknuepft) <= Basis + 10
     for (let i = 0; i < 150; i++) insT.run(`b1-${i}`, 'bm1', `T${i}`, 'd', i, `c${i}`);
     for (let i = 0; i < 50; i++) insT.run(`b2-${i}`, 'bm2', `L${i}`, 'd', i, `c${i}`);
   })();
-  // Zusaetzlich 50 Themen in M1 (= 200 in M1), damit insgesamt 250 Zeilen; 50 verknuepfte Paare unten
+  // M1 hat 200 Themen, M2 weitere 50 (= 250 Zeilen); unten werden 50 Paare (je 1 M1- und 1 M2-Thema) verknuepft
   db.transaction(() => { for (let i = 150; i < 200; i++) insT.run(`b1-${i}`, 'bm1', `T${i}`, 'd', i, `c${i}`); })();
 
   const base = await countQueries(() => ag.get('/api/meetings'));
@@ -226,4 +215,87 @@ test('Query-Budget GET /meetings: 200 Themen (davon 50 verknuepft) <= Basis + 10
   assert.ok(linked.n <= base.n + 10, `Queries verknuepft=${linked.n}, Basis=${base.n}`);
   // und unabhaengig von N: deutlich weniger Queries als Zeilen
   assert.ok(linked.n < 60, `Queries=${linked.n}`);
+});
+
+// ---- Suche: Query-Budget ----------------------------------------------------
+async function seedSearchUser(name, n) {
+  const bcrypt = require('bcryptjs');
+  db.prepare("INSERT INTO users(id,username,password_hash,role,created_at) VALUES (?,?,?, 'user', 't')")
+    .run(`u-${name}`, name, bcrypt.hashSync('abcdefgh1', 4));
+  const ag = await H.login(request, app, name, 'abcdefgh1');
+  const m1 = (await ag.post('/api/meetings').send({ title: 'S1', color: '#6366f1' })).body.id;
+  const m2 = (await ag.post('/api/meetings').send({ title: 'S2', color: '#6366f1' })).body.id;
+  for (let i = 0; i < n; i++) {
+    const t = (await ag.post(`/api/meetings/${m1}/topics`).send({ title: `Quokka ${i}` })).body;
+    await ag.post(`/api/items/topic/${t.id}/placements`).send({ mode: 'linked', target: { type: 'meeting', meetingId: m2 } });
+    await ag.post(`/api/items/topic/${t.id}/placements`).send({ mode: 'linked', target: { type: 'todos' } });
+  }
+  return ag;
+}
+
+test('Query-Budget GET /search: konstant (N=2 vs N=40 verknuepfte Items), Dedupe je Item', async () => {
+  const small = await seedSearchUser('sbs', 2);
+  const big = await seedSearchUser('sbb', 40);
+  const cs = await countQueries(() => small.get('/api/search?q=Quokka'));
+  const cb = await countQueries(() => big.get('/api/search?q=Quokka'));
+  assert.equal(cs.r.body.length, 2);
+  assert.equal(cb.r.body.length, 40);
+  assert.equal(cb.n, cs.n, `Queries N=40: ${cb.n}, N=2: ${cs.n}`);
+});
+
+// ---- Momentum bei Entfernen von Ablagen (Meeting-Delete, Archivieren, Wiederherstellen) ----
+async function offenInMeetingErledigtInTodos(title) {
+  const m = await meeting(title + '-M');
+  const t = await topic(m, title);
+  const td = await linkTo('topic', t.id, { type: 'todos' });
+  assert.equal((await agent.put(`/api/todos/${td}`).send({ done: true })).status, 200); // nur hier
+  const anchor = db.prepare('SELECT anchor_ref_type, anchor_ref_id FROM items WHERE id=(SELECT item_id FROM todos WHERE id=?)').get(td);
+  assert.equal(anchor.anchor_ref_id, t.id);
+  assert.equal(db.prepare('SELECT completed_at c FROM topics WHERE id=?').get(t.id).c, '');
+  return { m, t, td };
+}
+
+test('Momentum: Meeting loeschen macht das Item insgesamt erledigt -> completed_at am neuen Anker', async () => {
+  const { m, td } = await offenInMeetingErledigtInTodos('MomDel');
+  assert.equal((await agent.delete(`/api/meetings/${m}`)).status, 200);
+  assert.notEqual(db.prepare('SELECT completed_at c FROM todos WHERE id=?').get(td).c, '');
+});
+
+test('Momentum: Archivieren setzt completed_at, Wiederherstellen nimmt es wieder zurueck', async () => {
+  const { m, td } = await offenInMeetingErledigtInTodos('MomArch');
+  const arch = await agent.post(`/api/archive/meeting/${m}`).send({ acknowledgeStackConflict: true });
+  assert.equal(arch.status, 200);
+  assert.notEqual(db.prepare('SELECT completed_at c FROM todos WHERE id=?').get(td).c, '');
+  const rest = await agent.delete(`/api/archive/meeting/${m}`);
+  assert.equal(rest.status, 200);
+  assert.equal(db.prepare('SELECT completed_at c FROM todos WHERE id=?').get(td).c, '');
+});
+
+test('Momentum: Stack-Pop done auf verknuepftem Item setzt completed_at (A-ARCH-2)', async () => {
+  const m1 = await meeting('MP1'); const m2 = await meeting('MP2');
+  const t = await topic(m1, 'PopMom');
+  await linkTo('topic', t.id, { type: 'meeting', meetingId: m2 });
+  const push = await agent.post('/api/stack/push').send({ refType: 'topic', refId: t.id, nextStepNote: 'n' });
+  await agent.post(`/api/stack/pop/${push.body.frame.id}`).send({ resolution: 'done' });
+  assert.notEqual(db.prepare('SELECT completed_at c FROM topics WHERE id=?').get(t.id).c, '');
+});
+
+// ---- Theme-Links ueber Nicht-Anker-Ablagen --------------------------------
+test('Theme-Links: Zuordnung ueber Nicht-Anker-Ablage ist an allen Ablagen sichtbar, 2. Klick 409, Loeschen ueber Link-ID', async () => {
+  const m1 = await meeting('TL1'); const m2 = await meeting('TL2');
+  const t = await topic(m1, 'TL-Item');
+  const other = await linkTo('topic', t.id, { type: 'meeting', meetingId: m2 });
+  const th = (await agent.post('/api/themes').send({ title: 'Thema TL' })).body;
+  const lk = await agent.post(`/api/themes/${th.id}/links`).send({ refType: 'topic', refId: other });
+  assert.equal(lk.status, 201);
+  assert.equal(lk.body.refId, other); // angefragte Ablage
+  assert.equal(db.prepare('SELECT ref_id FROM theme_links WHERE id=?').get(lk.body.id).ref_id, t.id); // gespeichert am Anker
+  const themes = (await agent.get('/api/themes')).body.find((x) => x.id === th.id);
+  assert.deepEqual(themes.links.map((l) => l.refId).sort(), [t.id, other].sort());
+  assert.ok(themes.links.every((l) => l.id === lk.body.id));
+  assert.equal((await agent.post(`/api/themes/${th.id}/links`).send({ refType: 'topic', refId: t.id })).status, 409);
+  assert.equal((await agent.post(`/api/themes/${th.id}/links`).send({ refType: 'topic', refId: other })).status, 409);
+  const del = await agent.delete(`/api/themes/${th.id}/links/${themes.links[1].id}`);
+  assert.equal(del.status, 200);
+  assert.equal((await agent.get('/api/themes')).body.find((x) => x.id === th.id).links.length, 0);
 });

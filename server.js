@@ -23,7 +23,8 @@ const backup = require('./lib/backup');
 const clientIdem = require('./lib/client-idempotency');
 const links = require('./lib/links');
 const linksMigrate = require('./lib/links/migrate');
-const { makeCanonBatch } = require('./lib/links/canon');
+const { makeCanon, makeCanonBatch, dataRefOf } = require('./lib/links/canon');
+const { removeStoredFiles: removeUploadedFiles } = require('./lib/uploads');
 const { createRateLimiter } = require('./lib/rate-limit');
 const { runCoreMigrations, rebuildSearchIndex } = require('./db/schema');
 let summaryScheduler; // wird nach dem Laden von ai/index.js weiter unten gesetzt
@@ -143,17 +144,8 @@ momentum.purgeMomentumOrphans(db);
 const childOps = links.createChildDataOps({ progress, assignments, summaries, momentum });
 
 // Dateien geloeschter Anhaenge erst NACH dem Commit entfernen (best effort,
-// nur Dateiname im Log, nie Pfade/Inhalte).
-function removeStoredFiles(files) {
-  const root = path.resolve(UPLOADS_DIR);
-  for (const f of Array.isArray(files) ? files : []) {
-    try {
-      const full = path.resolve(root, String(f));
-      if (!full.startsWith(root + path.sep)) continue; // Defense-in-depth
-      fs.unlinkSync(full);
-    } catch (_) { /* bereits weg oder nicht loeschbar - best effort */ }
-  }
-}
+// gemeinsamer Helfer lib/uploads.js mit Pfad-Guard).
+const removeStoredFiles = (files) => removeUploadedFiles(files, UPLOADS_DIR);
 
 try {
   const mig = linksMigrate.runLinksMigrations(db, { childOps, now: () => new Date() });
@@ -379,19 +371,19 @@ const requireAdmin = (req, res, next) => {
 const NA_SUMMARY = Object.freeze({ status: 'not_applicable', text: null, generatedAt: null, model: null, errorCode: null });
 const NA_SUMMARY_PAIR = Object.freeze({ progress: NA_SUMMARY, description: NA_SUMMARY });
 
-function parseMeeting(m, topics = [], summaryMap = null) {
+function parseMeeting(m, topics = []) {
   return {
     id: m.id, title: m.title, description: m.description, color: m.color,
     participants: JSON.parse(m.participants || '[]'),
     isRecurring: !!m.is_recurring, recurrencePattern: m.recurrence_pattern,
     nextDate: m.next_date, createdAt: m.created_at,
-    topics: topics.filter(t => t.meeting_id === m.id).map(t => parseTopic(t, summaryMap)),
+    topics: topics.filter(t => t.meeting_id === m.id).map(t => parseTopic(t)),
   };
 }
 // Legacy-Vertrag fuer alte Clients (Verlinkungskonzept): `isTodo` ist immer
 // false (deprecated), `groupId` = Item-ID bei verknuepftem Item, sonst null
 // (verknuepft <=> item_id gesetzt, Invariante I1). `linkInfo` additiv.
-function parseTopic(t, summaryMap = null, linkInfo = undefined) {
+function parseTopic(t, linkInfo = undefined) {
   const base = {
     id: t.id, meetingId: t.meeting_id, title: t.title, description: t.description,
     done: !!t.done, result: t.result, resultDate: t.result_date, createdAt: t.created_at,
@@ -401,7 +393,6 @@ function parseTopic(t, summaryMap = null, linkInfo = undefined) {
     isPrivate: !!t.is_private,
   };
   if (linkInfo !== undefined) base.linkInfo = linkInfo;
-  if (summaryMap) base.aiSummary = summaryMap.get(`topic:${t.id}`) || NA_SUMMARY_PAIR;
   return base;
 }
 
@@ -487,6 +478,12 @@ app.put(`${A}/password`, requireAuth, (req, res) => {
 // contactsForRefs. Kind-Daten (Zwischenstaende, KI, Kontakte) liegen am
 // Anker-Ref (dataRefType/dataRefId), Status/Archiv an der Ablage selbst.
 const canonBatch = makeCanonBatch((refs) => links.canonicalRefs(db, refs));
+// Aufloesung Ablage -> Anker-Ref (Kind-Daten-Module + alle Routen). EINE Stelle
+// fuer Default/Validierung (lib/links/canon.js); contact/knowledge_page etc.
+// werden unveraendert durchgereicht.
+const canonicalRefFn = (t, id) => links.canonicalRef(db, { refType: t, refId: id });
+const canonicalRefsFn = (refs) => links.canonicalRefs(db, refs);
+const canon = makeCanon(canonicalRefFn);
 
 function serializeItemRows(userId, { topicRows = [], todoRows = [] } = {}) {
   const out = { topics: new Map(), todos: new Map() };
@@ -498,12 +495,12 @@ function serializeItemRows(userId, { topicRows = [], todoRows = [] } = {}) {
 
   const refs = rows.map(r => ({ refType: r.refType, refId: r.refId }));
   const infoMap = links.linkInfoFor(db, userId, refs);
-  const canon = canonBatch(refs);
+  const canonItems = canonBatch(refs);
   const items = rows.map((r, i) => {
     const info = infoMap.get(`${r.refType}:${r.refId}`);
     return {
       refType: r.refType, refId: r.refId,
-      dataRefType: canon[i].dataRefType, dataRefId: canon[i].dataRefId,
+      dataRefType: canonItems[i].dataRefType, dataRefId: canonItems[i].dataRefId,
       refCreatedAt: r.row.created_at, refUpdatedAt: r.row.updated_at,
       // Item-Ebene: "erledigt" = insgesamt erledigt (allDone)
       refDone: info ? !!info.allDone : !!r.row.done,
@@ -517,16 +514,16 @@ function serializeItemRows(userId, { topicRows = [], todoRows = [] } = {}) {
   })), { settings: summarySettings, scheduler: summaryScheduler });
   const dataRefs = new Map();
   for (const it of items) {
-    const t = it.dataRefType || it.refType;
-    const id = it.dataRefId || it.refId;
-    dataRefs.set(`${t}:${id}`, { refType: t, refId: id });
+    const d = dataRefOf(it);
+    dataRefs.set(`${d.refType}:${d.refId}`, d);
   }
   const contactsMap = assignments.contactsForRefs(db, userId, [...dataRefs.values()]);
 
   rows.forEach((r, i) => {
     const it = items[i];
     const key = `${r.refType}:${r.refId}`;
-    const dKey = `${it.dataRefType || it.refType}:${it.dataRefId || it.refId}`;
+    const d = dataRefOf(it);
+    const dKey = `${d.refType}:${d.refId}`;
     const info = infoMap.get(key) ?? null;
     const common = {
       progress: progressMap.get(key) ?? null,
@@ -535,7 +532,7 @@ function serializeItemRows(userId, { topicRows = [], todoRows = [] } = {}) {
     };
     if (r.refType === 'topic') {
       out.topics.set(r.refId, {
-        ...parseTopic(r.row, null, info), ...common,
+        ...parseTopic(r.row, info), ...common,
         aiSummary: summaryMap.get(key) ?? null,
       });
     } else {
@@ -655,11 +652,14 @@ app.delete(`${A}/meetings/:id`, requireAuth, (req, res) => {
   // Alles in EINER Transaktion; Anhang-Dateien erst nach dem Commit.
   const uidNow = req.session.uid;
   let storedFiles = [];
+  let completionChanges = [];
   const found = db.transaction(() => {
     const m = db.prepare('SELECT id FROM meetings WHERE id=? AND user_id=?').get(req.params.id, uidNow);
     if (!m) return false;
     const refs = db.prepare('SELECT id FROM topics WHERE meeting_id=?').all(m.id).map(r => ({ refType: 'topic', refId: r.id }));
-    const { orphanRefs } = links.detachPlacements(db, refs, { childOps });
+    const det = links.detachPlacements(db, refs, { childOps });
+    const orphanRefs = det.orphanRefs;
+    completionChanges = det.completionChanges || [];
     db.prepare('DELETE FROM meetings WHERE id=? AND user_id=?').run(m.id, uidNow);
     if (orphanRefs.length) storedFiles = childOps.deleteAll(db, uidNow, orphanRefs).storedFiles || [];
     // Security-Review-Nachbesserung (Arbeitspaket B2): Falls das Meeting zuvor
@@ -669,6 +669,7 @@ app.delete(`${A}/meetings/:id`, requireAuth, (req, res) => {
   })();
   if (!found) return res.status(404).json({ error: 'Nicht gefunden' });
   removeStoredFiles(storedFiles);
+  for (const c of completionChanges) syncCompletionQuiet(c.anchorRef, c.done);
   res.json({ ok: true });
 });
 
@@ -724,7 +725,7 @@ app.post(`${A}/meetings/:id/topics`, requireAuth, createLimiter, (req, res) => {
   if (!tok.ok) return fail(res, 400, 'INVALID_CLIENT_TOKEN', 'Ungültiges Client-Token.');
   if (handleClientTokenReplay(res, req.session.uid, tok.token, 'topic',
     (id) => db.prepare('SELECT t.* FROM topics t JOIN meetings m ON m.id=t.meeting_id WHERE t.id=? AND m.user_id=?').get(id, req.session.uid),
-    (row) => ({ ...parseTopic(row, null, linkInfoOfRow(req.session.uid, 'topic', row)), contacts: [] }))) return;
+    (row) => ({ ...parseTopic(row, linkInfoOfRow(req.session.uid, 'topic', row)), contacts: [] }))) return;
   if (!ownsMeeting(req.session.uid, req.params.id)) return res.status(404).json({ error: 'Nicht gefunden' });
   if (meetingArchivedGuard(res, req.params.id)) return;
   const { title, description='', snoozedUntil, isTodo, dueDate, isPrivate } = body;
@@ -759,13 +760,13 @@ app.post(`${A}/meetings/:id/topics`, requireAuth, createLimiter, (req, res) => {
     if (tok.token && e && e.code === 'SQLITE_CONSTRAINT_PRIMARYKEY'
       && handleClientTokenReplay(res, req.session.uid, tok.token, 'topic',
         (rid) => db.prepare('SELECT t.* FROM topics t JOIN meetings m ON m.id=t.meeting_id WHERE t.id=? AND m.user_id=?').get(rid, req.session.uid),
-        (row) => ({ ...parseTopic(row, null, linkInfoOfRow(req.session.uid, 'topic', row)), contacts: [] }))) return;
+        (row) => ({ ...parseTopic(row, linkInfoOfRow(req.session.uid, 'topic', row)), contacts: [] }))) return;
     throw e;
   }
   // Neuanlage: noch keine Zuständigkeiten möglich -> immer leeres Array
   // (konsistent mit der contactsForRefs()-Anreicherung in GET /meetings).
   const created = db.prepare('SELECT * FROM topics WHERE id=?').get(id);
-  res.status(201).json({ ...parseTopic(created, null, linkInfoOfRow(req.session.uid, 'topic', created)), contacts: [] });
+  res.status(201).json({ ...parseTopic(created, linkInfoOfRow(req.session.uid, 'topic', created)), contacts: [] });
 });
 
 app.put(`${A}/meetings/:id/topics/reorder`, requireAuth, (req, res) => {
@@ -778,11 +779,52 @@ app.put(`${A}/meetings/:id/topics/reorder`, requireAuth, (req, res) => {
   res.json({ ok: true });
 });
 
+// Einheitliche Antwort beider Move-Routen, wenn das Item am Ziel schon eine Ablage hat.
+function failAlreadyPlaced(res) {
+  return fail(res, 409, 'ALREADY_PLACED', 'Das Element ist dort bereits vorhanden.');
+}
+
+// Umwandlungs-INSERT (Thema <-> ToDo): neue Zeile uebernimmt alle Inhalts- und
+// gemeinsamen Felder der Quelle (I7). completed_at nur bei eigenstaendigem Item
+// (sonst liegt es am Anker). kind/owner stammen aus fester Allowlist.
+function insertConvertedRow(kind, id, ownerId, t, sortOrder) {
+  const [table, ownerCol] = kind === 'todo' ? ['todos', 'user_id'] : ['topics', 'meeting_id'];
+  db.prepare(
+    `INSERT INTO ${table}(id,${ownerCol},title,description,done,result,result_date,snoozed_until,due_date,is_private,sort_order,created_at,updated_at,completed_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)`
+  ).run(id, ownerId, t.title, t.description, t.done, t.result, t.result_date,
+    t.snoozed_until || '', t.due_date || '', t.is_private ? 1 : 0, sortOrder,
+    new Date().toISOString(), t.updated_at || '', t.item_id ? '' : (t.completed_at || ''));
+}
+
 // Momentum-Hook fuer Item-Ebene (nach Commit, best effort): setzt/leert
 // completed_at am Anker, ohne Meilenstein/Toast.
 function syncCompletionQuiet(anchorRef, done, nowDate) {
   try { momentum.syncItemCompletion(db, { anchorRef, done: !!done, now: nowDate || new Date() }); }
   catch (e) { console.error('[momentum] item completion sync failed:', e.message || e); }
+}
+
+// Zustandsbasierter Abgleich fuer alle verknuepften Items mit einer Ablage in
+// diesem Meeting (nach Archivieren/Wiederherstellen): completed_at am Anker
+// gesetzt <=> Item insgesamt erledigt. Nur bei Abweichung wird geschrieben.
+function syncMeetingItemCompletion(d, meetingId) {
+  const nowDate = new Date();
+  const rows = d.prepare(
+    `SELECT DISTINCT t.item_id AS item_id, m.user_id AS user_id
+       FROM topics t JOIN meetings m ON m.id = t.meeting_id
+      WHERE t.meeting_id = ? AND t.item_id IS NOT NULL`
+  ).all(meetingId);
+  for (const it of rows) {
+    const pl = links.placementsOf(d, it.user_id, it.item_id);
+    if (!pl.length) continue;
+    const done = links.itemDoneOf(pl);
+    const item = d.prepare('SELECT anchor_ref_type, anchor_ref_id FROM items WHERE id = ?').get(it.item_id);
+    if (!item) continue;
+    const anchorRef = { refType: item.anchor_ref_type, refId: item.anchor_ref_id };
+    const table = anchorRef.refType === 'topic' ? 'topics' : 'todos'; // Allowlist
+    const cur = d.prepare(`SELECT completed_at AS c FROM ${table} WHERE id = ?`).get(anchorRef.refId);
+    if (!cur) continue;
+    if (done !== !!cur.c) syncCompletionQuiet(anchorRef, done, nowDate);
+  }
 }
 
 // Gemeinsamer Teil der PUT-Routen fuer Topics und Todos (Schnittstelle 3):
@@ -894,7 +936,7 @@ app.post(`${A}/meetings/:id/topics/:tid/share`, requireAuth, (req, res) => {
   }
   if (r.itemDoneBefore && !r.itemDoneAfter) syncCompletionQuiet(r.anchorRef, false, nowDate);
   const row = db.prepare('SELECT * FROM topics WHERE id=?').get(r.newRef.refId);
-  res.status(201).json(parseTopic(row, null, linkInfoOfRow(req.session.uid, 'topic', row)));
+  res.status(201).json(parseTopic(row, linkInfoOfRow(req.session.uid, 'topic', row)));
 });
 
 // Move topic → other meeting  OR  topic → personal todos
@@ -906,7 +948,6 @@ app.post(`${A}/meetings/:id/topics/:tid/move`, requireAuth, (req, res) => {
   // "In persönliches Todo umwandeln" (beide mutieren die Quelle).
   if (meetingArchivedGuard(res, req.params.id)) return;
   const { targetMeetingId } = req.body || {};
-  const alreadyPlaced = () => fail(res, 409, 'ALREADY_PLACED', 'Das Element ist dort bereits vorhanden.');
 
   if (targetMeetingId) {
     // ── Move to another meeting ────────────────────────────────
@@ -917,7 +958,7 @@ app.post(`${A}/meetings/:id/topics/:tid/move`, requireAuth, (req, res) => {
     if (archive.isArchived(db, 'meeting', targetMeetingId)) return res.status(404).json({ error: 'Ziel-Meeting nicht gefunden' });
     // Je Item hoechstens eine Ablage pro Meeting (I2).
     if (t.item_id && db.prepare('SELECT 1 FROM topics WHERE item_id=? AND meeting_id=?').get(t.item_id, targetMeetingId)) {
-      return alreadyPlaced();
+      return failAlreadyPlaced(res);
     }
     const maxOrder = db.prepare('SELECT COALESCE(MAX(sort_order),-1) as m FROM topics WHERE meeting_id=?').get(targetMeetingId).m;
     // item_id bleibt: das Thema bleibt Ablage desselben Items.
@@ -926,16 +967,11 @@ app.post(`${A}/meetings/:id/topics/:tid/move`, requireAuth, (req, res) => {
   } else {
     // ── Convert to personal todo ───────────────────────────────
     // Je Item hoechstens eine Ablage in "Meine ToDos" (I3, A-ARCH-8).
-    if (t.item_id && db.prepare('SELECT 1 FROM todos WHERE item_id=?').get(t.item_id)) return alreadyPlaced();
+    if (t.item_id && db.prepare('SELECT 1 FROM todos WHERE item_id=?').get(t.item_id)) return failAlreadyPlaced(res);
     const id = uid();
     db.transaction(() => {
       const mx = db.prepare('SELECT COALESCE(MAX(sort_order),-1) as m FROM todos WHERE user_id=?').get(req.session.uid).m;
-      // Gemeinsame Felder (Faelligkeit, Privat, Schlafen-bis) werden mitgenommen (I7);
-      // completed_at nur bei eigenstaendigem Item (sonst liegt es am Anker).
-      db.prepare('INSERT INTO todos(id,user_id,title,description,done,result,result_date,snoozed_until,due_date,is_private,sort_order,created_at,updated_at,completed_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)')
-        .run(id, req.session.uid, t.title, t.description, t.done, t.result, t.result_date,
-          t.snoozed_until || '', t.due_date || '', t.is_private ? 1 : 0, mx + 1,
-          new Date().toISOString(), t.updated_at || '', t.item_id ? '' : (t.completed_at || ''));
+      insertConvertedRow('todo', id, req.session.uid, t, mx + 1);
       // Zugehoerigkeit zum Item uebernehmen; gemeinsame Kind-Daten werden vorher
       // gesichert, damit das Loeschen der alten Zeile sie nie trifft.
       links.replacePlacementRow(db, { oldRef: { refType: 'topic', refId: t.id }, newRef: { refType: 'todo', refId: id }, childOps });
@@ -962,15 +998,12 @@ app.post(`${A}/todos/:id/move`, requireAuth, (req, res) => {
   // daher nur der Ziel-Guard - analog .../topics/:tid/move).
   if (archive.isArchived(db, 'meeting', targetMeetingId)) return res.status(404).json({ error: 'Meeting nicht gefunden' });
   if (t.item_id && db.prepare('SELECT 1 FROM topics WHERE item_id=? AND meeting_id=?').get(t.item_id, targetMeetingId)) {
-    return fail(res, 409, 'ALREADY_PLACED', 'Das Element ist dort bereits vorhanden.');
+    return failAlreadyPlaced(res);
   }
   const id = uid();
   db.transaction(() => {
     const maxOrder = db.prepare('SELECT COALESCE(MAX(sort_order),-1) as m FROM topics WHERE meeting_id=?').get(targetMeetingId).m;
-    db.prepare('INSERT INTO topics(id,meeting_id,title,description,done,result,result_date,snoozed_until,due_date,is_private,sort_order,created_at,updated_at,completed_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)')
-      .run(id, targetMeetingId, t.title, t.description, t.done, t.result, t.result_date,
-        t.snoozed_until || '', t.due_date || '', t.is_private ? 1 : 0, maxOrder + 1,
-        new Date().toISOString(), t.updated_at || '', t.item_id ? '' : (t.completed_at || ''));
+    insertConvertedRow('topic', id, targetMeetingId, t, maxOrder + 1);
     links.replacePlacementRow(db, { oldRef: { refType: 'todo', refId: t.id }, newRef: { refType: 'topic', refId: id }, childOps });
     // Transfer theme_links to the new topic
     db.prepare('UPDATE theme_links SET ref_type=?, ref_id=? WHERE ref_type=? AND ref_id=?').run('topic', id, 'todo', t.id);
@@ -1104,7 +1137,7 @@ app.put(`${A}/todos/:id/themes`, requireAuth, (req, res) => {
 
   const now = new Date().toISOString();
   // Topic-Zuordnungen haengen am Anker des Items (Verlinkungskonzept).
-  const c = links.canonicalRef(db, { refType: 'todo', refId: t.id });
+  const c = canon('todo', t.id);
   db.transaction(() => {
     db.prepare('DELETE FROM theme_links WHERE ref_type=? AND ref_id=?').run(c.refType, c.refId);
     const ins = db.prepare('INSERT INTO theme_links(id,theme_id,ref_type,ref_id,created_at) VALUES (?,?,?,?,?)');
@@ -1144,19 +1177,55 @@ function themeDescendantIds(rootId, userId) {
   return rows.map(r => r.id);
 }
 
+// Verlinkungskonzept: theme_links haengen am Anker des Items. Fuer die Antwort wird
+// jede Zeile additiv auf ALLE Ablagen des Items expandiert (gleiche Link-ID,
+// refType/refId je Ablage, dedupliziert), damit Clients die Zuordnung an jeder
+// Ablage sehen. Batch: 2 Queries fuer item_ids + 2 fuer die Ablagen.
+function expandThemeLinks(userId, rows) {
+  const ids = { topic: [], todo: [] };
+  for (const l of rows) if (ids[l.ref_type]) ids[l.ref_type].push(l.ref_id);
+  const itemOf = new Map(); // `${type}:${id}` -> item_id
+  for (const [type, table] of [['topic', 'topics'], ['todo', 'todos']]) {
+    const list = [...new Set(ids[type])];
+    if (!list.length) continue;
+    for (const r of db.prepare(
+      `SELECT id, item_id FROM ${table} WHERE item_id IS NOT NULL AND id IN (${list.map(() => '?').join(',')})`
+    ).all(...list)) itemOf.set(`${type}:${r.id}`, r.item_id);
+  }
+  if (!itemOf.size) return rows;
+  const placementsByItem = links.placementsOfMany(db, userId, [...itemOf.values()]);
+  const out = [];
+  const seen = new Set();
+  for (const l of rows) {
+    const itemId = itemOf.get(`${l.ref_type}:${l.ref_id}`);
+    const pls = itemId ? placementsByItem.get(itemId) : null;
+    const variants = pls && pls.length
+      ? pls.map(p => ({ ...l, ref_type: p.refType, ref_id: p.refId }))
+      : [l];
+    for (const v of variants) {
+      const k = `${v.id}|${v.ref_type}|${v.ref_id}`;
+      if (seen.has(k)) continue;
+      seen.add(k);
+      out.push(v);
+    }
+  }
+  return out;
+}
+
 app.get(`${A}/themes`, requireAuth, (req, res) => {
   const ts = db.prepare('SELECT * FROM themes WHERE user_id=? ORDER BY sort_order,created_at').all(req.session.uid);
-  const links = ts.length
+  const themeLinkRows = ts.length
     ? db.prepare(`SELECT * FROM theme_links WHERE theme_id IN (${ts.map(()=>'?').join(',')})`)
         .all(...ts.map(t => t.id))
     : [];
   // Additive Archiv-Anreicherung (Arbeitspaket B2): Links auf archivierte
   // Topics bleiben enthalten (nicht herausgefiltert), bekommen aber
   // zusätzlich `archived: boolean`.
+  const expanded = expandThemeLinks(req.session.uid, themeLinkRows);
   const archivedByTopic = archivedFlagsForTopics(
-    links.filter(l => l.ref_type === 'topic').map(l => l.ref_id)
+    expanded.filter(l => l.ref_type === 'topic').map(l => l.ref_id)
   );
-  const themes = ts.map(t => parseTheme(t, links));
+  const themes = ts.map(t => parseTheme(t, expanded));
   for (const theme of themes) {
     for (const link of theme.links) {
       if (link.refType === 'topic') link.archived = archivedByTopic.get(link.refId) === true;
@@ -1279,14 +1348,13 @@ app.post(`${A}/themes/:id/links`, requireAuth, (req, res) => {
   if (!ownsRef(req.session.uid, refType, refId)) return res.status(404).json({ error: 'Nicht gefunden' });
   if (refType === 'topic' && topicArchivedGuard(res, refId)) return;
   // Verlinkungskonzept: Topic-Zuordnungen haengen am Anker des Items.
-  const c = (refType === 'topic' || refType === 'todo')
-    ? links.canonicalRef(db, { refType, refId })
-    : { refType, refId };
+  const c = canon(refType, refId);
   try {
     const id = uid();
     db.prepare('INSERT INTO theme_links(id,theme_id,ref_type,ref_id,created_at) VALUES (?,?,?,?,?)')
       .run(id, t.id, c.refType, c.refId, new Date().toISOString());
-    res.status(201).json({ id, themeId: t.id, refType: c.refType, refId: c.refId });
+    // Antwort = angefragte Ablage (gespeichert wird am Anker)
+    res.status(201).json({ id, themeId: t.id, refType, refId });
   } catch(e) {
     if (e.message.includes('UNIQUE')) return res.status(409).json({ error: 'Bereits verknüpft' });
     throw e;
@@ -1668,16 +1736,12 @@ app.get(`${A}/search`, requireAuth, (req, res) => {
     .map(r => ({ refType: r.ref_type, refId: r.ref_id }));
   const infoMap = hitRefs.length ? links.linkInfoFor(db, req.session.uid, hitRefs) : new Map();
   const itemSeen = new Set();
-  const placementRank = (p) => (p.location === 'todos' ? 0 : p.archived ? 2 : 1);
+  // EIN Batch fuer die Ablagen aller getroffenen verknuepften Items (2 Queries,
+  // unabhaengig von der Trefferzahl): natuerliche Reihenfolge ohne isCurrent-Bias.
+  const placementsByItem = links.placementsOfMany(
+    db, req.session.uid, [...infoMap.values()].map(i => i.id).filter(Boolean));
   function representative(info) {
-    const sorted = info.placements.map((p, idx) => ({ p, idx }))
-      .sort((a, b) => (placementRank(a.p) - placementRank(b.p)) || (a.idx - b.idx)).map(x => x.p);
-    let natural = sorted;
-    // Mehrere aktive Meeting-Ablagen: Reihenfolge nach Meeting-Sortierung exakt
-    // ueber placementsOf (ohne isCurrent-Bias) bestimmen.
-    if (info.id && sorted.filter(p => !p.archived && p.location === 'meeting').length > 1) {
-      natural = links.placementsOf(db, req.session.uid, info.id);
-    }
+    const natural = (info.id && placementsByItem.get(info.id)) || info.placements;
     const rep = natural.find(p => !p.archived) || natural[0];
     const placements = [rep, ...natural.filter(p => p !== rep)]
       .map(p => ({ ...p, isCurrent: p.refType === rep.refType && p.refId === rep.refId }));
@@ -1775,10 +1839,6 @@ summaries.configure({ scheduler: summaryScheduler });
 function isRefReadOnly(refType, refId) {
   return refType === 'topic' && !!archive.isTopicArchived(db, refId);
 }
-
-// Verlinkungskonzept: Aufloesung Ablage -> Anker-Ref (Kind-Daten-Module).
-const canonicalRefFn = (t, id) => links.canonicalRef(db, { refType: t, refId: id });
-const canonicalRefsFn = (refs) => links.canonicalRefs(db, refs);
 
 // `ownsRef` wird weiter unten (Stack-Layer, Paket "Erweiterung v1.1 Phase 2")
 // als function-Deklaration definiert und ist dank Hoisting hier bereits nutzbar.
@@ -2300,7 +2360,7 @@ app.post(`${A}/stack/push`, requireAuth, (req, res) => {
 
   // Verlinkungskonzept: Frames liegen am Anker des Items ("liegt schon auf
   // dem Stack" gilt damit fuer das ganze Item, nicht je Ablage).
-  const canonRef = links.canonicalRef(db, { refType, refId });
+  const canonRef = canon(refType, refId);
   const dup = db.prepare(
     'SELECT id FROM stack_frames WHERE user_id=? AND ref_type=? AND ref_id=? AND popped_at IS NULL'
   ).get(req.session.uid, canonRef.refType, canonRef.refId);
@@ -2378,6 +2438,8 @@ function applyDoneResolution(db, userId, f, { result, resultDate }) {
     scope: 'everywhere', nowIso, childOps,
   });
   const ok = r.ok === true;
+  // A-ARCH-2: Item-Ebene - completed_at nur bei allDone-Wechsel (still, ohne Toast).
+  if (ok && r.itemDoneBefore !== r.itemDoneAfter) syncCompletionQuiet(r.anchorRef, r.itemDoneAfter);
   if (f.ref_type === 'topic') applied.topicDone = ok;
   else if (f.ref_type === 'todo') applied.todoDone = ok;
   if (ok && result != null) applied.resultSaved = true;
@@ -2542,9 +2604,7 @@ const MAX_FILE_SIZE     = 50 * 1024 * 1024; // 50 MB
 // Verlinkungskonzept: Anhaenge haengen am ANKER des Items; Ownership/Archiv-
 // Guard gelten fuer den angefragten Ref (knowledge_page bleibt unveraendert).
 function attachmentRef(refType, refId) {
-  return (refType === 'topic' || refType === 'todo')
-    ? links.canonicalRef(db, { refType, refId })
-    : { refType, refId };
+  return canon(refType, refId);
 }
 
 function checkAttachmentOwnership(refType, refId, uid) {
@@ -2632,9 +2692,8 @@ app.delete(`${A}/attachments/:id`, requireAuth, (req, res) => {
   const a = db.prepare('SELECT * FROM attachments WHERE id=? AND user_id=?').get(req.params.id, req.session.uid);
   if (!a) return res.status(404).json({ error: 'Nicht gefunden' });
   if (a.ref_type === 'topic' && topicArchivedGuard(res, a.ref_id)) return;
-  const filePath = path.join(UPLOADS_DIR, a.stored_as);
-  try { fs.unlinkSync(filePath); } catch (_) { /* already gone */ }
   db.prepare('DELETE FROM attachments WHERE id=?').run(a.id);
+  removeStoredFiles([a.stored_as]);
   res.json({ ok: true });
 });
 
@@ -2810,10 +2869,21 @@ app.use(`${A}/archive`, archive.createArchiveRouter({
   now: () => new Date(),
   // Verlinkungskonzept: vorgebundene Closures (childOps bereits gebunden), alles-oder-nichts.
   links: {
-    detachPlacements: (d, refs) => links.detachPlacements(d, refs, { childOps }),
-    reanchorAwayFromMeeting: (d, mid) => links.reanchorAwayFromMeeting(d, mid, { childOps }),
+    detachPlacements: (d, refs) => {
+      const r = links.detachPlacements(d, refs, { childOps });
+      for (const c of r.completionChanges || []) syncCompletionQuiet(c.anchorRef, c.done);
+      return r;
+    },
+    reanchorAwayFromMeeting: (d, mid) => {
+      const r = links.reanchorAwayFromMeeting(d, mid, { childOps });
+      // Archivierte Ablagen zaehlen nicht mehr fuer "insgesamt erledigt".
+      syncMeetingItemCompletion(d, mid);
+      return r;
+    },
     classifyForRemoval: (d, refs) => links.classifyForRemoval(d, refs),
   },
+  // Wiederherstellen: Ablagen des Meetings zaehlen wieder -> completed_at abgleichen.
+  onRestored: (d, mid) => syncMeetingItemCompletion(d, mid),
   enrichTopics: enrichArchiveTopics,
 }));
 
@@ -2830,9 +2900,7 @@ app.use(A, links.createLinksRouter({
   clientIdem,
   childOps,
   serializeRows: serializeRefs,
-  onItemCompletionChanged: ({ anchorRef, done, nowIso }) => {
-    momentum.syncItemCompletion(db, { anchorRef, done: !!done, now: nowIso });
-  },
+  onItemCompletionChanged: ({ anchorRef, done, nowIso }) => syncCompletionQuiet(anchorRef, done, new Date(nowIso)),
   now: () => new Date(),
 }));
 
