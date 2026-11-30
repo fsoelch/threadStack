@@ -61,6 +61,10 @@ struct PendingTopicPayload: Codable, Equatable {
     var descriptionHTML: String
     var isTodo: Bool
     var snoozedUntil: String?
+    /// Verlinkungskonzept (I2): additiv und optional - alte gespeicherte Outbox-Eintraege ohne diese
+    /// Felder bleiben decodierbar (synthesized Codable: decodeIfPresent).
+    var dueDate: String? = nil
+    var isPrivate: Bool? = nil
 }
 
 enum PendingRef: Codable, Equatable {
@@ -182,7 +186,8 @@ struct PendingChange: Codable, Equatable, Identifiable {
         guard case .topic(let p) = payload else { return nil }
         return Topic(id: localEntityId, meetingId: p.meetingId, title: p.title, description: p.descriptionHTML,
                      done: false, result: "", resultDate: "", groupId: nil, isTodo: p.isTodo,
-                     snoozedUntil: p.snoozedUntil, sortOrder: nil, createdAt: capturedAtISO)
+                     snoozedUntil: p.snoozedUntil, sortOrder: nil, createdAt: capturedAtISO,
+                     dueDate: p.dueDate, isPrivate: p.isPrivate ?? false)
     }
 
     /// `resolvedRef`: Typ/ID des Vorhabens (bei lokalem Vorhaben dessen `local-…`-ID).
