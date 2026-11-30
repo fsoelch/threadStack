@@ -37,6 +37,27 @@ test('unlink Nicht-Anker: eigenstaendig, Zuweisungen kopiert, Status zurueckgese
   assert.equal(h.count(db, 'SELECT COUNT(*) c FROM items'), 1);
 });
 
+test('unlink Nicht-Anker mit verirrten Kind-Daten: Daten am Anker, Zuordnung einmal an der Loesung, Zuweisungen kopiert', () => {
+  const { db, childOps } = linked3();
+  db.prepare("INSERT INTO themes(id,user_id,title,created_at) VALUES ('th','u1','Th','t')").run();
+  db.prepare("INSERT INTO theme_links(id,theme_id,ref_type,ref_id,created_at) VALUES ('l1','th','topic','t2','t')").run();
+  db.prepare("INSERT INTO contacts(id,user_id,name,created_at) VALUES ('c1','u1','C','t')").run();
+  db.prepare("INSERT INTO contact_assignments(id,user_id,contact_id,ref_type,ref_id,created_at) VALUES ('a1','u1','c1','topic','t2','t')").run();
+  prog(db, 'pS', 'topic', 't2');
+  db.prepare("INSERT INTO attachments(id,user_id,ref_type,ref_id,filename,stored_as,created_at) VALUES ('atS','u1','topic','t2','f','s.bin','t')").run();
+  const r = ops.unlinkPlacement(db, { userId: 'u1', ref: T('t2'), nowIso: NOW, childOps });
+  assert.equal(r.ok, true);
+  assert.deepEqual(r.anchorRef, T('t1'));
+  assert.equal(h.count(db, "SELECT COUNT(*) c FROM progress_entries WHERE ref_type='topic' AND ref_id='t1'"), 1);
+  assert.equal(h.count(db, "SELECT COUNT(*) c FROM attachments WHERE ref_type='topic' AND ref_id='t1'"), 1);
+  assert.equal(h.count(db, "SELECT COUNT(*) c FROM progress_entries WHERE ref_id='t2'"), 0);
+  assert.equal(h.count(db, "SELECT COUNT(*) c FROM attachments WHERE ref_id='t2'"), 0);
+  assert.equal(h.count(db, "SELECT COUNT(*) c FROM theme_links WHERE ref_type='topic' AND ref_id='t2'"), 1);
+  assert.equal(h.count(db, "SELECT COUNT(*) c FROM theme_links WHERE ref_type='topic' AND ref_id='t1'"), 1);
+  assert.equal(h.count(db, "SELECT COUNT(*) c FROM contact_assignments WHERE ref_type='topic' AND ref_id='t2'"), 1);
+  assert.equal(h.count(db, "SELECT COUNT(*) c FROM contact_assignments WHERE ref_type='topic' AND ref_id='t1'"), 1);
+});
+
 test('unlink Anker: vorher Re-Anchoring, Kind-Daten wandern mit; bei 1 verbleibender Ablage Aufloesen', () => {
   const db = h.mkDb();
   h.meeting(db, 'm1'); h.meeting(db, 'm2', 'u1', 1);
