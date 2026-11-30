@@ -47,7 +47,7 @@ test('Stack GET: peek liefert einzelnes Frame, 404 bei fremd', async (t) => {
   assert.equal(r404.status, 404);
 });
 
-test('Stack GET: gelöschter Topic erscheint als (gelöscht)', async (t) => {
+test('Stack GET: gelöschter Topic entfernt seinen Frame', async (t) => {
   const dir = setupEnv();
   const { app, db } = loadServer(REPO_ROOT);
   t.after(() => cleanup(dir));
@@ -56,8 +56,9 @@ test('Stack GET: gelöschter Topic erscheint als (gelöscht)', async (t) => {
   await agent.post('/api/stack/push').send({ refType: 'topic', refId: topicId, nextStepNote: 'x' });
   await agent.delete(`/api/meetings/${meetingId}/topics/${topicId}`);
 
+  // Verlinkungskonzept (Schnittstelle 4): beim vollstaendigen Loeschen eines
+  // Items werden auch seine Stack-Frames entfernt (childOps.deleteAll) - kein
+  // Frame auf ein geloeschtes Thema mehr ("(geloescht)"-Leichen entfallen).
   const r = await agent.get('/api/stack');
-  assert.equal(r.body.frames.length, 1);
-  assert.equal(r.body.frames[0].title, '(gelöscht)');
-  assert.equal(r.body.frames[0].ref_exists, false);
+  assert.equal(r.body.frames.length, 0);
 });

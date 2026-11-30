@@ -21,6 +21,9 @@ const assignments = require('./lib/contacts/assignments');
 const momentum = require('./lib/momentum');
 const backup = require('./lib/backup');
 const clientIdem = require('./lib/client-idempotency');
+const links = require('./lib/links');
+const linksMigrate = require('./lib/links/migrate');
+const { makeCanonBatch } = require('./lib/links/canon');
 const { createRateLimiter } = require('./lib/rate-limit');
 const { runCoreMigrations, rebuildSearchIndex } = require('./db/schema');
 let summaryScheduler; // wird nach dem Laden von ai/index.js weiter unten gesetzt
@@ -97,6 +100,12 @@ progress.dropProgressGoal(db);
 archive.runArchiveMigrations(db);
 archive.purgeArchiveOrphans(db);
 
+// ── Migration: Verlinkungskonzept (Schema, Paket B0) ────────────
+// Additiv/idempotent (items, topics.item_id/due_date/is_private, todos.item_id).
+// Laeuft NACH Kern- und Archiv-Migrationen; die datenumformende Migration
+// (runLinksMigrations) folgt weiter unten NACH den Momentum-Migrationen.
+links.runLinksSchemaMigrations(db);
+
 // ── Migration: Ansprechpartner (Kontakte) & Kontakt-Zuständigkeiten
 // (Arbeitspaket B1/B3/B4, Ansprechpartner-Erweiterung) ────
 // Reihenfolge (verbindlich, siehe Abschlussberichte B1/B2/B3):
@@ -128,6 +137,37 @@ assignments.purgeAssignmentOrphans(db);
 // konsistent mit der sonstigen "Kern zuerst, dann Erweiterungen"-Reihenfolge).
 momentum.runMomentumMigrations(db);
 momentum.purgeMomentumOrphans(db);
+
+// ── Verlinkungskonzept: Kind-Daten-Buendel + Migration/Reparatur (B5) ──
+// EINE childOps-Instanz fuer Boot, Restore, Router und alle Routen.
+const childOps = links.createChildDataOps({ progress, assignments, summaries, momentum });
+
+// Dateien geloeschter Anhaenge erst NACH dem Commit entfernen (best effort,
+// nur Dateiname im Log, nie Pfade/Inhalte).
+function removeStoredFiles(files) {
+  const root = path.resolve(UPLOADS_DIR);
+  for (const f of Array.isArray(files) ? files : []) {
+    try {
+      const full = path.resolve(root, String(f));
+      if (!full.startsWith(root + path.sep)) continue; // Defense-in-depth
+      fs.unlinkSync(full);
+    } catch (_) { /* bereits weg oder nicht loeschbar - best effort */ }
+  }
+}
+
+try {
+  const mig = linksMigrate.runLinksMigrations(db, { childOps, now: () => new Date() });
+  const rep = linksMigrate.purgeLinksOrphans(db, { childOps, now: () => new Date() });
+  removeStoredFiles(rep.storedFiles);
+  if (mig.groupsMerged || mig.todoPlacementsCreated || mig.demotedDuplicates || rep.dissolved || rep.reanchored || rep.cleared || rep.deleted) {
+    console.log(`[links] migration: groupsMerged=${mig.groupsMerged} todoPlacementsCreated=${mig.todoPlacementsCreated} demotedDuplicates=${mig.demotedDuplicates}; repair: dissolved=${rep.dissolved} reanchored=${rep.reanchored} cleared=${rep.cleared} deleted=${rep.deleted}`);
+  }
+} catch (e) {
+  // Kein Teilzustand (Transaktion); Boot bricht ab, damit nie auf einem
+  // halb migrierten Bestand gearbeitet wird. Nur Meldung, keine Inhalte.
+  console.error('[links] migration failed:', e && e.message ? e.message : e);
+  throw e;
+}
 
 // ── Migration: Backup/Restore (Admin, Web-only, Arbeitspaket B1/B2) ──────
 // Rein additiv (Singleton-Zeile backup_settings, referenziert users(id)) -
@@ -232,26 +272,9 @@ function fail(res, status, code, msg, extra) {
   res.status(status).json(Object.assign({ error: msg, code }, extra || {}));
 }
 
-// Idempotenz-Replay (Paket P1, S-1/S-2): einheitliche Behandlung eines
-// vorhandenen Client-Tokens fuer POST /todos und POST /meetings/:id/topics.
-// loadRow() liefert die (eigentumsgeprueft geladene) Zeile oder undefined,
-// toBody(row) den 200-Body. Liefert true, wenn bereits geantwortet wurde.
-function handleClientTokenReplay(res, userId, token, refType, loadRow, toBody) {
-  if (!token) return false;
-  const hit = clientIdem.lookupClientToken(db, userId, token);
-  if (!hit) return false;
-  if (hit.refType !== refType) {
-    fail(res, 409, 'CLIENT_TOKEN_CONFLICT', 'Client-Token wurde bereits für einen anderen Eintrag verwendet.');
-    return true;
-  }
-  const row = loadRow(hit.refId);
-  if (row) {
-    res.status(200).json({ ...toBody(row), idempotent: true });
-  } else {
-    fail(res, 410, 'CLIENT_TOKEN_TARGET_GONE', 'Dieser Eintrag wurde bereits übertragen und inzwischen entfernt.', { refType, refId: hit.refId });
-  }
-  return true;
-}
+// Idempotenz-Replay (Paket P1, S-1/S-2): zentrale Implementierung in
+// lib/client-idempotency (auch vom Links-Router genutzt).
+const handleClientTokenReplay = clientIdem.createReplayHandler({ db, fail });
 
 function stripUnsafeHtml(s) {
   if (!s || typeof s !== 'string') return s;
@@ -365,15 +388,26 @@ function parseMeeting(m, topics = [], summaryMap = null) {
     topics: topics.filter(t => t.meeting_id === m.id).map(t => parseTopic(t, summaryMap)),
   };
 }
-function parseTopic(t, summaryMap = null) {
+// Legacy-Vertrag fuer alte Clients (Verlinkungskonzept): `isTodo` ist immer
+// false (deprecated), `groupId` = Item-ID bei verknuepftem Item, sonst null
+// (verknuepft <=> item_id gesetzt, Invariante I1). `linkInfo` additiv.
+function parseTopic(t, summaryMap = null, linkInfo = undefined) {
   const base = {
     id: t.id, meetingId: t.meeting_id, title: t.title, description: t.description,
     done: !!t.done, result: t.result, resultDate: t.result_date, createdAt: t.created_at,
-    sortOrder: t.sort_order, isTodo: !!t.is_todo, groupId: t.group_id ?? null,
+    sortOrder: t.sort_order, isTodo: false, groupId: t.item_id || null,
     snoozedUntil: t.snoozed_until || null,
+    dueDate: t.due_date || null,
+    isPrivate: !!t.is_private,
   };
+  if (linkInfo !== undefined) base.linkInfo = linkInfo;
   if (summaryMap) base.aiSummary = summaryMap.get(`topic:${t.id}`) || NA_SUMMARY_PAIR;
   return base;
+}
+
+// LinkInfo einer einzelnen Zeile (fuer Einzel-Antworten, ein Batch-Aufruf).
+function linkInfoOfRow(userId, refType, row) {
+  return links.linkInfoFor(db, userId, [{ refType, refId: row.id }]).get(`${refType}:${row.id}`) || null;
 }
 
 const A = BASE + '/api';
@@ -446,6 +480,101 @@ app.put(`${A}/password`, requireAuth, (req, res) => {
   });
 });
 
+// ── Gemeinsame Serialisierung von Topic-/Todo-Zeilen (Schnittstelle 14) ──
+// EINE Implementierung fuer GET /meetings, GET /todos, GET /themes/:id/todos,
+// Links-Router und Archiv-Detail. Query-Budget unabhaengig von der Anzahl der
+// Zeilen: canonicalRefs (3) + linkInfoFor (4) + summaryFor + forRefs +
+// contactsForRefs. Kind-Daten (Zwischenstaende, KI, Kontakte) liegen am
+// Anker-Ref (dataRefType/dataRefId), Status/Archiv an der Ablage selbst.
+const canonBatch = makeCanonBatch((refs) => links.canonicalRefs(db, refs));
+
+function serializeItemRows(userId, { topicRows = [], todoRows = [] } = {}) {
+  const out = { topics: new Map(), todos: new Map() };
+  const rows = [
+    ...topicRows.map(row => ({ refType: 'topic', refId: row.id, row })),
+    ...todoRows.map(row => ({ refType: 'todo', refId: row.id, row })),
+  ];
+  if (!rows.length) return out;
+
+  const refs = rows.map(r => ({ refType: r.refType, refId: r.refId }));
+  const infoMap = links.linkInfoFor(db, userId, refs);
+  const canon = canonBatch(refs);
+  const items = rows.map((r, i) => {
+    const info = infoMap.get(`${r.refType}:${r.refId}`);
+    return {
+      refType: r.refType, refId: r.refId,
+      dataRefType: canon[i].dataRefType, dataRefId: canon[i].dataRefId,
+      refCreatedAt: r.row.created_at, refUpdatedAt: r.row.updated_at,
+      // Item-Ebene: "erledigt" = insgesamt erledigt (allDone)
+      refDone: info ? !!info.allDone : !!r.row.done,
+      refSnoozedUntil: r.row.snoozed_until || null,
+    };
+  });
+  const progressMap = progress.summaryFor(db, userId, items);
+  const summarySettings = ai.loadSettings(db, userId);
+  const summaryMap = summaries.forRefs(db, userId, items.map(it => ({
+    refType: it.refType, refId: it.refId, dataRefType: it.dataRefType, dataRefId: it.dataRefId,
+  })), { settings: summarySettings, scheduler: summaryScheduler });
+  const dataRefs = new Map();
+  for (const it of items) {
+    const t = it.dataRefType || it.refType;
+    const id = it.dataRefId || it.refId;
+    dataRefs.set(`${t}:${id}`, { refType: t, refId: id });
+  }
+  const contactsMap = assignments.contactsForRefs(db, userId, [...dataRefs.values()]);
+
+  rows.forEach((r, i) => {
+    const it = items[i];
+    const key = `${r.refType}:${r.refId}`;
+    const dKey = `${it.dataRefType || it.refType}:${it.dataRefId || it.refId}`;
+    const info = infoMap.get(key) ?? null;
+    const common = {
+      progress: progressMap.get(key) ?? null,
+      contacts: contactsMap.get(dKey) ?? [],
+      linkInfo: info,
+    };
+    if (r.refType === 'topic') {
+      out.topics.set(r.refId, {
+        ...parseTopic(r.row, null, info), ...common,
+        aiSummary: summaryMap.get(key) ?? null,
+      });
+    } else {
+      out.todos.set(r.refId, {
+        ...parseTodo(r.row, info), ...common,
+        aiSummary: summaryMap.get(key) || NA_SUMMARY_PAIR,
+      });
+    }
+  });
+  return out;
+}
+
+// Variante fuer den Links-Router: (userId, refs) -> Map<'type:id', Objekt>.
+// Fremde/unbekannte Refs fehlen (nutzergebundenes Laden ueber ops.loadRow).
+function serializeRefs(userId, refs) {
+  const topicRows = [];
+  const todoRows = [];
+  for (const r of refs) {
+    const row = links.loadRow(db, userId, r);
+    if (!row) continue;
+    (r.refType === 'topic' ? topicRows : todoRows).push(row);
+  }
+  const ser = serializeItemRows(userId, { topicRows, todoRows });
+  const result = new Map();
+  for (const [id, v] of ser.topics) result.set(`topic:${id}`, v);
+  for (const [id, v] of ser.todos) result.set(`todo:${id}`, v);
+  return result;
+}
+
+// Archiv-Detail: Map<topicId, {progress, linkInfo, contacts, aiSummary}> fuer JEDE Zeile.
+function enrichArchiveTopics(userId, topicRows) {
+  const ser = serializeItemRows(userId, { topicRows });
+  const map = new Map();
+  for (const [id, v] of ser.topics) {
+    map.set(id, { progress: v.progress, linkInfo: v.linkInfo, contacts: v.contacts, aiSummary: v.aiSummary });
+  }
+  return map;
+}
+
 // ── Meeting routes ───────────────────────────────────────────
 app.get(`${A}/meetings`, requireAuth, (req, res) => {
   // Archivierte Meetings werden hier bewusst ausgeblendet (Arbeitspaket B2,
@@ -457,33 +586,14 @@ app.get(`${A}/meetings`, requireAuth, (req, res) => {
   const ts = ms.length
     ? db.prepare(`SELECT * FROM topics WHERE meeting_id IN (${ms.map(()=>'?').join(',')}) ORDER BY sort_order, created_at`).all(...ms.map(m=>m.id))
     : [];
-  // Additive Progress-Anreicherung (Fortschrittsverlauf): EINE Batch-Query
-  // über summaryFor() für alle Topics dieser Meetings (kein N+1) - Ergebnis
-  // wird nachträglich in die bereits geparsten Topic-Objekte gejoint, ohne
-  // parseMeeting()/parseTopic() selbst anzufassen.
-  const topicItems = ts.map(t => ({
-    refType: 'topic', refId: t.id,
-    refCreatedAt: t.created_at, refUpdatedAt: t.updated_at,
-    refDone: !!t.done, refSnoozedUntil: t.snoozed_until || null,
-  }));
-  const progressMap = progress.summaryFor(db, req.session.uid, topicItems);
-  // Additive KI-Zusammenfassungs-Anreicherung (Paket S3): EIN forRefs()-Aufruf
-  // für alle Topics dieser Meetings (kein N+1), niemals ein KI-Aufruf hier.
-  const summaryItems = ts.map(t => ({ refType: 'topic', refId: t.id }));
-  const summarySettings = ai.loadSettings(db, req.session.uid);
-  const summaryMap = summaries.forRefs(db, req.session.uid, summaryItems, { settings: summarySettings, scheduler: summaryScheduler });
-  // Additive Zuständigkeits-Anreicherung (Ansprechpartner-Erweiterung,
-  // Arbeitspaket B3/B4): EIN contactsForRefs()-Aufruf für alle Topics dieser
-  // Meetings (kein N+1), analog zum Progress-/KI-Zusammenfassungs-Muster oben.
-  const contactsMap = assignments.contactsForRefs(db, req.session.uid, topicItems);
-  const meetings = ms.map(m => parseMeeting(m, ts));
-  for (const meeting of meetings) {
-    for (const topic of meeting.topics) {
-      topic.progress = progressMap.get(`topic:${topic.id}`) ?? null;
-      topic.aiSummary = summaryMap.get(`topic:${topic.id}`) ?? null;
-      topic.contacts = contactsMap.get(`topic:${topic.id}`) ?? [];
-    }
-  }
+  // Additive Anreicherung (Fortschritt, KI-Zusammenfassung, Zuständigkeiten,
+  // linkInfo) ueber die gemeinsame Batch-Serialisierung (kein N+1).
+  const ser = serializeItemRows(req.session.uid, { topicRows: ts });
+  const meetings = ms.map(m => {
+    const meeting = parseMeeting(m, []);
+    meeting.topics = ts.filter(t => t.meeting_id === m.id).map(t => ser.topics.get(t.id));
+    return meeting;
+  });
   res.json(meetings);
 });
 
@@ -538,24 +648,27 @@ app.put(`${A}/meetings/:id`, requireAuth, (req, res) => {
 
 app.delete(`${A}/meetings/:id`, requireAuth, (req, res) => {
   // SQLite kaskadiert topics.meeting_id (ON DELETE CASCADE) automatisch beim
-  // Löschen des Meetings — die betroffenen Topic-IDs müssen daher VORHER
-  // eingesammelt werden, damit der Fortschrittsverlauf (progress_entries/
-  // progress_meta), die Kontakt-Zuständigkeiten (contact_assignments) UND
-  // die KI-Zusammenfassungen (Paket S3) für diese Topics ebenfalls sofort
-  // aufgeräumt werden.
-  const topicIds = db.prepare('SELECT id FROM topics WHERE meeting_id=?').all(req.params.id).map(r => r.id);
-  const r = db.prepare('DELETE FROM meetings WHERE id=? AND user_id=?').run(req.params.id, req.session.uid);
-  if (!r.changes) return res.status(404).json({ error: 'Nicht gefunden' });
-  if (topicIds.length) {
-    progress.deleteForRefs(db, topicIds.map(id => ({ refType: 'topic', refId: id })));
-    assignments.deleteForRefs(db, topicIds.map(id => ({ refType: 'topic', refId: id })));
-    try { summaries.deleteForRefs(db, req.session.uid, topicIds.map(id => ({ refType: 'topic', refId: id }))); }
-    catch (_) { /* best effort */ }
-  }
-  // Security-Review-Nachbesserung (Arbeitspaket B2): Falls das Meeting zuvor
-  // archiviert war, bleibt sonst eine verwaiste archive_state-Zeile zurück
-  // (räumt sich sonst erst beim nächsten Serverstart per purgeArchiveOrphans auf).
-  archive.deleteState(db, 'meeting', req.params.id);
+  // Löschen des Meetings. Verlinkungskonzept: vorher die Ablagen verknuepfter
+  // Items aus ihren Items loesen (Re-Anchoring/Aufloesen) - Kind-Daten
+  // (Fortschritt, Zuweisungen, KI, Anhaenge, ...) werden nur fuer die
+  // `orphanRefs` geloescht; Items mit weiteren Ablagen behalten ihre Daten.
+  // Alles in EINER Transaktion; Anhang-Dateien erst nach dem Commit.
+  const uidNow = req.session.uid;
+  let storedFiles = [];
+  const found = db.transaction(() => {
+    const m = db.prepare('SELECT id FROM meetings WHERE id=? AND user_id=?').get(req.params.id, uidNow);
+    if (!m) return false;
+    const refs = db.prepare('SELECT id FROM topics WHERE meeting_id=?').all(m.id).map(r => ({ refType: 'topic', refId: r.id }));
+    const { orphanRefs } = links.detachPlacements(db, refs, { childOps });
+    db.prepare('DELETE FROM meetings WHERE id=? AND user_id=?').run(m.id, uidNow);
+    if (orphanRefs.length) storedFiles = childOps.deleteAll(db, uidNow, orphanRefs).storedFiles || [];
+    // Security-Review-Nachbesserung (Arbeitspaket B2): Falls das Meeting zuvor
+    // archiviert war, bleibt sonst eine verwaiste archive_state-Zeile zurück.
+    archive.deleteState(db, 'meeting', m.id);
+    return true;
+  })();
+  if (!found) return res.status(404).json({ error: 'Nicht gefunden' });
+  removeStoredFiles(storedFiles);
   res.json({ ok: true });
 });
 
@@ -611,14 +724,16 @@ app.post(`${A}/meetings/:id/topics`, requireAuth, createLimiter, (req, res) => {
   if (!tok.ok) return fail(res, 400, 'INVALID_CLIENT_TOKEN', 'Ungültiges Client-Token.');
   if (handleClientTokenReplay(res, req.session.uid, tok.token, 'topic',
     (id) => db.prepare('SELECT t.* FROM topics t JOIN meetings m ON m.id=t.meeting_id WHERE t.id=? AND m.user_id=?').get(id, req.session.uid),
-    (row) => ({ ...parseTopic(row), contacts: [] }))) return;
+    (row) => ({ ...parseTopic(row, null, linkInfoOfRow(req.session.uid, 'topic', row)), contacts: [] }))) return;
   if (!ownsMeeting(req.session.uid, req.params.id)) return res.status(404).json({ error: 'Nicht gefunden' });
   if (meetingArchivedGuard(res, req.params.id)) return;
-  const { title, description='', snoozedUntil, isTodo } = body;
+  const { title, description='', snoozedUntil, isTodo, dueDate, isPrivate } = body;
   if (!title?.trim()) return res.status(400).json({ error: 'Titel erforderlich' });
   if (String(title).length > MAX_TITLE) return res.status(400).json({ error: 'Titel zu lang' });
   if (String(description).length > MAX_DESC) return res.status(400).json({ error: 'Beschreibung zu lang' });
   if (snoozedUntil !== undefined && !isValidDate(snoozedUntil)) return res.status(400).json({ error: 'Ungültiges Schlafen-bis-Datum' });
+  if (dueDate !== undefined && !isValidDate(dueDate)) return res.status(400).json({ error: 'Ungültiges Fälligkeitsdatum' });
+  if (isPrivate !== undefined && typeof isPrivate !== 'boolean') return res.status(400).json({ error: 'Ungültiger Wert für isPrivate' });
   const cap = clientIdem.parseCapturedAt(body.capturedAt);
   if (!cap.ok) return fail(res, 400, 'INVALID_CAPTURED_AT', 'Ungültiger Erfassungszeitpunkt.');
   const cleanDesc = stripUnsafeHtml(description);
@@ -629,19 +744,28 @@ app.post(`${A}/meetings/:id/topics`, requireAuth, createLimiter, (req, res) => {
   // wird der Replay-Pfad ausgefuehrt (200 mit dem bereits angelegten Eintrag).
   try { db.transaction(() => {
     const maxOrder = db.prepare('SELECT COALESCE(MAX(sort_order),-1) as m FROM topics WHERE meeting_id=?').get(req.params.id).m;
-    db.prepare(`INSERT INTO topics(id,meeting_id,title,description,done,result,result_date,is_todo,snoozed_until,created_at,sort_order) VALUES (?,?,?,?,0,'','',?,?,?,?)`)
-      .run(id, req.params.id, title.trim(), cleanDesc, isTodo ? 1 : 0, snoozedUntil || '', cap.iso || nowIso, maxOrder + 1);
+    db.prepare(`INSERT INTO topics(id,meeting_id,title,description,done,result,result_date,snoozed_until,due_date,is_private,created_at,sort_order) VALUES (?,?,?,?,0,'','',?,?,?,?,?)`)
+      .run(id, req.params.id, title.trim(), cleanDesc, snoozedUntil || '', dueDate || '', isPrivate ? 1 : 0, cap.iso || nowIso, maxOrder + 1);
+    // Legacy: isTodo:true = "verknuepft in Meine ToDos ablegen" (kein is_todo mehr).
+    if (isTodo === true) {
+      const lr = links.createPlacement(db, {
+        userId: req.session.uid, source: { refType: 'topic', refId: id }, mode: 'linked',
+        target: { type: 'todos' }, confirmPrivate: false, nowIso, childOps,
+      });
+      if (!lr.ok) throw new Error('legacy isTodo placement failed');
+    }
     if (tok.token) clientIdem.recordClientToken(db, { userId: req.session.uid, token: tok.token, refType: 'topic', refId: id, nowIso });
   })(); } catch (e) {
     if (tok.token && e && e.code === 'SQLITE_CONSTRAINT_PRIMARYKEY'
       && handleClientTokenReplay(res, req.session.uid, tok.token, 'topic',
         (rid) => db.prepare('SELECT t.* FROM topics t JOIN meetings m ON m.id=t.meeting_id WHERE t.id=? AND m.user_id=?').get(rid, req.session.uid),
-        (row) => ({ ...parseTopic(row), contacts: [] }))) return;
+        (row) => ({ ...parseTopic(row, null, linkInfoOfRow(req.session.uid, 'topic', row)), contacts: [] }))) return;
     throw e;
   }
   // Neuanlage: noch keine Zuständigkeiten möglich -> immer leeres Array
   // (konsistent mit der contactsForRefs()-Anreicherung in GET /meetings).
-  res.status(201).json({ ...parseTopic(db.prepare('SELECT * FROM topics WHERE id=?').get(id)), contacts: [] });
+  const created = db.prepare('SELECT * FROM topics WHERE id=?').get(id);
+  res.status(201).json({ ...parseTopic(created, null, linkInfoOfRow(req.session.uid, 'topic', created)), contacts: [] });
 });
 
 app.put(`${A}/meetings/:id/topics/reorder`, requireAuth, (req, res) => {
@@ -654,6 +778,95 @@ app.put(`${A}/meetings/:id/topics/reorder`, requireAuth, (req, res) => {
   res.json({ ok: true });
 });
 
+// Momentum-Hook fuer Item-Ebene (nach Commit, best effort): setzt/leert
+// completed_at am Anker, ohne Meilenstein/Toast.
+function syncCompletionQuiet(anchorRef, done, nowDate) {
+  try { momentum.syncItemCompletion(db, { anchorRef, done: !!done, now: nowDate || new Date() }); }
+  catch (e) { console.error('[momentum] item completion sync failed:', e.message || e); }
+}
+
+// Gemeinsamer Teil der PUT-Routen fuer Topics und Todos (Schnittstelle 3):
+// validiert die Eingaben, schreibt ueber links.applyUpdate und baut die Antwort.
+function handleItemUpdate(req, res, ref) {
+  const userId = req.session.uid;
+  const body = req.body || {};
+  const { title, description, done, result, resultDate, isTodo, snoozedUntil, dueDate, isPrivate, scope, utcOffsetMinutes } = body;
+  if (title !== undefined && String(title).length > MAX_TITLE) return res.status(400).json({ error: 'Titel zu lang' });
+  if (description !== undefined && String(description).length > MAX_DESC) return res.status(400).json({ error: 'Beschreibung zu lang' });
+  if (snoozedUntil !== undefined && !isValidDate(snoozedUntil)) return res.status(400).json({ error: 'Ungültiges Schlafen-bis-Datum' });
+  if (dueDate !== undefined && !isValidDate(dueDate)) return res.status(400).json({ error: 'Ungültiges Fälligkeitsdatum' });
+  if (resultDate !== undefined && !isValidDate(resultDate)) return res.status(400).json({ error: 'Ungültiges Ergebnis-Datum' });
+  if (isPrivate !== undefined && typeof isPrivate !== 'boolean') return res.status(400).json({ error: 'Ungültiger Wert für isPrivate' });
+  const nowDate = new Date();
+  const nowIso = nowDate.toISOString();
+  const r = links.applyUpdate(db, {
+    userId, ref,
+    shared: {
+      title: title !== undefined && title !== null ? String(title) : undefined,
+      description: description !== undefined && description !== null ? stripUnsafeHtml(String(description)) : undefined,
+      snoozedUntil: snoozedUntil !== undefined ? (snoozedUntil || null) : undefined,
+      dueDate: dueDate !== undefined ? (dueDate || null) : undefined,
+      isPrivate,
+    },
+    state: {
+      done: done !== undefined && done !== null ? !!done : undefined,
+      result: result !== undefined && result !== null ? stripUnsafeHtml(String(result)) : undefined,
+      resultDate: resultDate !== undefined && resultDate !== null ? String(resultDate) : undefined,
+    },
+    scope,
+    legacyIsTodo: ref.refType === 'topic' && isTodo === true,
+    nowIso, childOps,
+  });
+  if (!r.ok) return fail(res, r.status, r.code, r.message);
+
+  const responseBody = { ok: true };
+  const info = links.linkInfoFor(db, userId, [ref]).get(`${ref.refType}:${ref.refId}`);
+  if (info) responseBody.linkInfo = info;
+  if (r.descriptionChanged) {
+    let pendingSummary = false;
+    try {
+      // Kind-Daten (KI-Zusammenfassung) liegen am Anker: einmal je Item.
+      const sm = summaries.onDescriptionChanged({ userId, refType: r.anchorRef.refType, refId: r.anchorRef.refId, reason: 'updated' });
+      pendingSummary = !!(sm && sm.enqueued);
+    } catch (_) { /* best effort — Zusammenfassung darf das Speichern nie verhindern */ }
+    responseBody.aiSummary = { pending: pendingSummary };
+  }
+  // Sichtbarer Fortschritt (M1/M2), Item-Ebene: nur wenn sich "insgesamt
+  // erledigt" geaendert hat, mit dem ANKER-Ref.
+  if (r.itemDoneBefore !== r.itemDoneAfter) {
+    try {
+      const offsetMinutes = momentumUtcOffsetMinutes(utcOffsetMinutes);
+      const a = r.anchorRef;
+      const { milestones } = a.refType === 'topic'
+        ? momentum.applyTopicDoneChange(db, { topicId: a.refId, userId, done: r.itemDoneAfter, topicTitle: r.anchorTitle, now: nowDate, itemLevel: true })
+        : momentum.applyTodoDoneChange(db, { todoId: a.refId, userId, done: r.itemDoneAfter, now: nowDate, itemLevel: true });
+      const weeklyCompletedCount = momentum.weeklyCompletedCount(db, { userId, utcOffsetMinutes: offsetMinutes, now: nowDate });
+      responseBody.momentum = { weeklyCompletedCount, milestones };
+    } catch (e) {
+      console.error('[momentum] completion hook failed:', e.message || e);
+    }
+  }
+  res.json(responseBody);
+}
+
+// Gemeinsamer Teil der DELETE-Routen (Schnittstelle 4).
+function handleItemDelete(req, res, ref) {
+  const userId = req.session.uid;
+  const scope = req.query.scope === undefined ? 'here' : req.query.scope;
+  const r = links.removePlacement(db, { userId, ref, scope, nowIso: new Date().toISOString(), childOps });
+  if (!r.ok) return fail(res, r.status, r.code, r.message);
+  removeStoredFiles(r.storedFiles); // erst NACH dem Commit
+  if (r.anchorRef && r.itemDoneBefore !== r.itemDoneAfter) syncCompletionQuiet(r.anchorRef, r.itemDoneAfter);
+  const remaining = r.remainingRef
+    ? {
+      refType: r.remainingRef.refType, refId: r.remainingRef.refId,
+      linkInfo: links.linkInfoFor(db, userId, [r.remainingRef]).get(`${r.remainingRef.refType}:${r.remainingRef.refId}`) || null,
+    }
+    : null;
+  res.json({ ok: true, scope, itemDeleted: r.itemDeleted, removedCount: r.removedRefs.length, remaining });
+}
+
+// Legacy-Alias: "Thema teilen" = Verlinken (mode linked) in ein anderes Meeting.
 app.post(`${A}/meetings/:id/topics/:tid/share`, requireAuth, (req, res) => {
   if (!ownsMeeting(req.session.uid, req.params.id)) return res.status(404).json({ error: 'Nicht gefunden' });
   const t = db.prepare('SELECT * FROM topics WHERE id=? AND meeting_id=?').get(req.params.tid, req.params.id);
@@ -661,27 +874,27 @@ app.post(`${A}/meetings/:id/topics/:tid/share`, requireAuth, (req, res) => {
   // Quell-Meeting archiviert -> 409 (der aktuell bearbeitete Kontext).
   if (meetingArchivedGuard(res, req.params.id)) return;
   const { targetMeetingId } = req.body || {};
-  if (!targetMeetingId) return res.status(400).json({ error: 'targetMeetingId erforderlich' });
+  if (!targetMeetingId || typeof targetMeetingId !== 'string') return res.status(400).json({ error: 'targetMeetingId erforderlich' });
   if (!ownsMeeting(req.session.uid, targetMeetingId)) return res.status(404).json({ error: 'Ziel-Meeting nicht gefunden' });
   // Ziel-Meeting archiviert -> 404 (kein 409, das Ziel ist nicht der aktuell
   // bearbeitete Kontext - identische Antwort wie "Ziel-Meeting existiert nicht").
   if (archive.isArchived(db, 'meeting', targetMeetingId)) return res.status(404).json({ error: 'Ziel-Meeting nicht gefunden' });
   if (targetMeetingId === req.params.id) return res.status(400).json({ error: 'Quelle und Ziel sind identisch' });
 
-  let groupId = t.group_id;
-  if (!groupId) {
-    groupId = crypto.randomUUID ? crypto.randomUUID() : uid();
-    db.prepare('UPDATE topics SET group_id=? WHERE id=?').run(groupId, t.id);
+  const nowDate = new Date();
+  const r = links.createPlacement(db, {
+    userId: req.session.uid, source: { refType: 'topic', refId: t.id }, mode: 'linked',
+    target: { type: 'meeting', meetingId: targetMeetingId }, confirmPrivate: false,
+    nowIso: nowDate.toISOString(), childOps,
+  });
+  if (!r.ok) {
+    // Alte Clients kennen den Text "Thema ist bereits in diesem Meeting vorhanden".
+    const msg = r.code === 'ALREADY_PLACED' ? 'Thema ist bereits in diesem Meeting vorhanden' : r.message;
+    return fail(res, r.status, r.code, msg);
   }
-
-  const existing = db.prepare('SELECT id FROM topics WHERE group_id=? AND meeting_id=?').get(groupId, targetMeetingId);
-  if (existing) return res.status(409).json({ error: 'Thema ist bereits in diesem Meeting vorhanden' });
-
-  const newId = uid();
-  const maxOrder = db.prepare('SELECT COALESCE(MAX(sort_order),-1) as m FROM topics WHERE meeting_id=?').get(targetMeetingId).m;
-  db.prepare(`INSERT INTO topics(id,meeting_id,title,description,done,result,result_date,created_at,sort_order,group_id) VALUES (?,?,?,?,0,'','',?,?,?)`)
-    .run(newId, targetMeetingId, t.title, t.description, new Date().toISOString(), maxOrder + 1, groupId);
-  res.status(201).json(parseTopic(db.prepare('SELECT * FROM topics WHERE id=?').get(newId)));
+  if (r.itemDoneBefore && !r.itemDoneAfter) syncCompletionQuiet(r.anchorRef, false, nowDate);
+  const row = db.prepare('SELECT * FROM topics WHERE id=?').get(r.newRef.refId);
+  res.status(201).json(parseTopic(row, null, linkInfoOfRow(req.session.uid, 'topic', row)));
 });
 
 // Move topic → other meeting  OR  topic → personal todos
@@ -693,39 +906,47 @@ app.post(`${A}/meetings/:id/topics/:tid/move`, requireAuth, (req, res) => {
   // "In persönliches Todo umwandeln" (beide mutieren die Quelle).
   if (meetingArchivedGuard(res, req.params.id)) return;
   const { targetMeetingId } = req.body || {};
+  const alreadyPlaced = () => fail(res, 409, 'ALREADY_PLACED', 'Das Element ist dort bereits vorhanden.');
 
   if (targetMeetingId) {
     // ── Move to another meeting ────────────────────────────────
+    if (typeof targetMeetingId !== 'string') return res.status(400).json({ error: 'Ungültiges Ziel' });
     if (targetMeetingId === req.params.id) return res.status(400).json({ error: 'Quelle und Ziel sind identisch' });
     if (!ownsMeeting(req.session.uid, targetMeetingId)) return res.status(404).json({ error: 'Ziel-Meeting nicht gefunden' });
     // Ziel-Meeting archiviert -> 404 (kein 409, siehe .../share-Route oben).
     if (archive.isArchived(db, 'meeting', targetMeetingId)) return res.status(404).json({ error: 'Ziel-Meeting nicht gefunden' });
-    const maxOrder = db.prepare('SELECT COALESCE(MAX(sort_order),-1) as m FROM topics WHERE meeting_id=?').get(targetMeetingId).m;
-    // Dissolve any shared-group linkage first (the topic leaves its origin meeting)
-    if (t.group_id) {
-      const remaining = db.prepare('SELECT id FROM topics WHERE group_id=? AND id!=?').all(t.group_id, t.id);
-      if (remaining.length === 1) db.prepare('UPDATE topics SET group_id=NULL WHERE id=?').run(remaining[0].id);
+    // Je Item hoechstens eine Ablage pro Meeting (I2).
+    if (t.item_id && db.prepare('SELECT 1 FROM topics WHERE item_id=? AND meeting_id=?').get(t.item_id, targetMeetingId)) {
+      return alreadyPlaced();
     }
-    db.prepare('UPDATE topics SET meeting_id=?, sort_order=?, group_id=NULL WHERE id=?').run(targetMeetingId, maxOrder + 1, t.id);
+    const maxOrder = db.prepare('SELECT COALESCE(MAX(sort_order),-1) as m FROM topics WHERE meeting_id=?').get(targetMeetingId).m;
+    // item_id bleibt: das Thema bleibt Ablage desselben Items.
+    db.prepare('UPDATE topics SET meeting_id=?, sort_order=? WHERE id=?').run(targetMeetingId, maxOrder + 1, t.id);
     res.json({ ok: true, targetType: 'meeting', targetId: targetMeetingId });
   } else {
     // ── Convert to personal todo ───────────────────────────────
+    // Je Item hoechstens eine Ablage in "Meine ToDos" (I3, A-ARCH-8).
+    if (t.item_id && db.prepare('SELECT 1 FROM todos WHERE item_id=?').get(t.item_id)) return alreadyPlaced();
     const id = uid();
-    const mx = db.prepare('SELECT COALESCE(MAX(sort_order),-1) as m FROM todos WHERE user_id=?').get(req.session.uid).m;
-    db.prepare('INSERT INTO todos(id,user_id,title,description,done,result,result_date,sort_order,created_at) VALUES (?,?,?,?,?,?,?,?,?)')
-      .run(id, req.session.uid, t.title, t.description, t.done, t.result, t.result_date, mx + 1, new Date().toISOString());
-    // Transfer theme_links to the new todo
-    db.prepare('UPDATE theme_links SET ref_type=?, ref_id=? WHERE ref_type=? AND ref_id=?').run('todo', id, 'topic', t.id);
-    // Transfer Kontakt-Zuständigkeiten (Ansprechpartner-Erweiterung, B3/B4):
-    // sonst gehen bestehende Zuordnungen bei der Konvertierung verloren.
-    assignments.moveAssignments(db, { refType: 'topic', refId: t.id }, { refType: 'todo', refId: id });
-    // Dissolve group if needed
-    if (t.group_id) {
-      const remaining = db.prepare('SELECT id FROM topics WHERE group_id=? AND id!=?').all(t.group_id, t.id);
-      if (remaining.length === 1) db.prepare('UPDATE topics SET group_id=NULL WHERE id=?').run(remaining[0].id);
-    }
-    db.prepare('DELETE FROM topics WHERE id=?').run(t.id);
-    progress.retargetRef(db, 'topic', t.id, 'todo', id);
+    db.transaction(() => {
+      const mx = db.prepare('SELECT COALESCE(MAX(sort_order),-1) as m FROM todos WHERE user_id=?').get(req.session.uid).m;
+      // Gemeinsame Felder (Faelligkeit, Privat, Schlafen-bis) werden mitgenommen (I7);
+      // completed_at nur bei eigenstaendigem Item (sonst liegt es am Anker).
+      db.prepare('INSERT INTO todos(id,user_id,title,description,done,result,result_date,snoozed_until,due_date,is_private,sort_order,created_at,updated_at,completed_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)')
+        .run(id, req.session.uid, t.title, t.description, t.done, t.result, t.result_date,
+          t.snoozed_until || '', t.due_date || '', t.is_private ? 1 : 0, mx + 1,
+          new Date().toISOString(), t.updated_at || '', t.item_id ? '' : (t.completed_at || ''));
+      // Zugehoerigkeit zum Item uebernehmen; gemeinsame Kind-Daten werden vorher
+      // gesichert, damit das Loeschen der alten Zeile sie nie trifft.
+      links.replacePlacementRow(db, { oldRef: { refType: 'topic', refId: t.id }, newRef: { refType: 'todo', refId: id }, childOps });
+      // Transfer theme_links to the new todo
+      db.prepare('UPDATE theme_links SET ref_type=?, ref_id=? WHERE ref_type=? AND ref_id=?').run('todo', id, 'topic', t.id);
+      // Transfer Kontakt-Zuständigkeiten (Ansprechpartner-Erweiterung, B3/B4):
+      // sonst gehen bestehende Zuordnungen bei der Konvertierung verloren.
+      assignments.moveAssignments(db, { refType: 'topic', refId: t.id }, { refType: 'todo', refId: id });
+      db.prepare('DELETE FROM topics WHERE id=?').run(t.id);
+      progress.retargetRef(db, 'topic', t.id, 'todo', id);
+    })();
     res.json({ ok: true, targetType: 'todo', newId: id });
   }
 });
@@ -735,22 +956,30 @@ app.post(`${A}/todos/:id/move`, requireAuth, (req, res) => {
   const t = db.prepare('SELECT * FROM todos WHERE id=? AND user_id=?').get(req.params.id, req.session.uid);
   if (!t) return res.status(404).json({ error: 'Nicht gefunden' });
   const { targetMeetingId } = req.body || {};
-  if (!targetMeetingId) return res.status(400).json({ error: 'targetMeetingId erforderlich' });
+  if (!targetMeetingId || typeof targetMeetingId !== 'string') return res.status(400).json({ error: 'targetMeetingId erforderlich' });
   if (!ownsMeeting(req.session.uid, targetMeetingId)) return res.status(404).json({ error: 'Meeting nicht gefunden' });
   // Ziel-Meeting archiviert -> 404 (das Todo selbst ist nicht archivierbar,
   // daher nur der Ziel-Guard - analog .../topics/:tid/move).
   if (archive.isArchived(db, 'meeting', targetMeetingId)) return res.status(404).json({ error: 'Meeting nicht gefunden' });
+  if (t.item_id && db.prepare('SELECT 1 FROM topics WHERE item_id=? AND meeting_id=?').get(t.item_id, targetMeetingId)) {
+    return fail(res, 409, 'ALREADY_PLACED', 'Das Element ist dort bereits vorhanden.');
+  }
   const id = uid();
-  const maxOrder = db.prepare('SELECT COALESCE(MAX(sort_order),-1) as m FROM topics WHERE meeting_id=?').get(targetMeetingId).m;
-  db.prepare('INSERT INTO topics(id,meeting_id,title,description,done,result,result_date,sort_order,created_at) VALUES (?,?,?,?,?,?,?,?,?)')
-    .run(id, targetMeetingId, t.title, t.description, t.done, t.result, t.result_date, maxOrder + 1, new Date().toISOString());
-  // Transfer theme_links to the new topic
-  db.prepare('UPDATE theme_links SET ref_type=?, ref_id=? WHERE ref_type=? AND ref_id=?').run('topic', id, 'todo', t.id);
-  // Transfer Kontakt-Zuständigkeiten (Ansprechpartner-Erweiterung, B3/B4):
-  // sonst gehen bestehende Zuordnungen bei der Konvertierung verloren.
-  assignments.moveAssignments(db, { refType: 'todo', refId: t.id }, { refType: 'topic', refId: id });
-  db.prepare('DELETE FROM todos WHERE id=?').run(t.id);
-  progress.retargetRef(db, 'todo', t.id, 'topic', id);
+  db.transaction(() => {
+    const maxOrder = db.prepare('SELECT COALESCE(MAX(sort_order),-1) as m FROM topics WHERE meeting_id=?').get(targetMeetingId).m;
+    db.prepare('INSERT INTO topics(id,meeting_id,title,description,done,result,result_date,snoozed_until,due_date,is_private,sort_order,created_at,updated_at,completed_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)')
+      .run(id, targetMeetingId, t.title, t.description, t.done, t.result, t.result_date,
+        t.snoozed_until || '', t.due_date || '', t.is_private ? 1 : 0, maxOrder + 1,
+        new Date().toISOString(), t.updated_at || '', t.item_id ? '' : (t.completed_at || ''));
+    links.replacePlacementRow(db, { oldRef: { refType: 'todo', refId: t.id }, newRef: { refType: 'topic', refId: id }, childOps });
+    // Transfer theme_links to the new topic
+    db.prepare('UPDATE theme_links SET ref_type=?, ref_id=? WHERE ref_type=? AND ref_id=?').run('topic', id, 'todo', t.id);
+    // Transfer Kontakt-Zuständigkeiten (Ansprechpartner-Erweiterung, B3/B4):
+    // sonst gehen bestehende Zuordnungen bei der Konvertierung verloren.
+    assignments.moveAssignments(db, { refType: 'todo', refId: t.id }, { refType: 'topic', refId: id });
+    db.prepare('DELETE FROM todos WHERE id=?').run(t.id);
+    progress.retargetRef(db, 'todo', t.id, 'topic', id);
+  })();
   res.json({ ok: true, targetMeetingId, newId: id });
 });
 
@@ -759,63 +988,7 @@ app.put(`${A}/meetings/:id/topics/:tid`, requireAuth, (req, res) => {
   const t = db.prepare('SELECT * FROM topics WHERE id=? AND meeting_id=?').get(req.params.tid, req.params.id);
   if (!t) return res.status(404).json({ error: 'Nicht gefunden' });
   if (topicArchivedGuard(res, t.id)) return;
-  const { title=t.title, description=t.description, done, result, resultDate, isTodo, snoozedUntil, utcOffsetMinutes } = req.body || {};
-  if (String(title).length > MAX_TITLE) return res.status(400).json({ error: 'Titel zu lang' });
-  if (snoozedUntil !== undefined && !isValidDate(snoozedUntil)) return res.status(400).json({ error: 'Ungültiges Schlafen-bis-Datum' });
-  if (resultDate !== undefined && !isValidDate(resultDate)) return res.status(400).json({ error: 'Ungültiges Ergebnis-Datum' });
-  const cleanDesc = stripUnsafeHtml(description);
-  const descriptionChanged = cleanDesc !== t.description;
-  const doneChanged = done !== undefined && !!done !== !!t.done;
-  const nowDate = new Date();
-  const nowIso = nowDate.toISOString();
-  db.prepare('UPDATE topics SET title=?,description=?,done=?,result=?,result_date=?,is_todo=?,snoozed_until=?,updated_at=? WHERE id=?').run(
-    title, cleanDesc,
-    done !== undefined ? (done?1:0) : t.done,
-    result ?? t.result,
-    resultDate ?? t.result_date,
-    isTodo !== undefined ? (isTodo?1:0) : t.is_todo,
-    snoozedUntil !== undefined ? (snoozedUntil || '') : t.snoozed_until,
-    nowIso,
-    t.id
-  );
-  // Propagate title+description changes to all group members
-  let groupMemberIds = [];
-  if (t.group_id) {
-    db.prepare('UPDATE topics SET title=?, description=?, updated_at=? WHERE group_id=? AND id!=?')
-      .run(title, cleanDesc, nowIso, t.group_id, t.id);
-    if (descriptionChanged) {
-      groupMemberIds = db.prepare('SELECT id FROM topics WHERE group_id=? AND id!=?').all(t.group_id, t.id).map(r => r.id);
-    }
-  }
-  const responseBody = { ok: true };
-  if (descriptionChanged) {
-    let pendingSummary = false;
-    try {
-      const r = summaries.onDescriptionChanged({ userId: req.session.uid, refType: 'topic', refId: t.id, reason: 'updated' });
-      pendingSummary = !!(r && r.enqueued);
-    } catch (_) { /* best effort — Zusammenfassung darf das Speichern nie verhindern */ }
-    for (const memberId of groupMemberIds) {
-      try { summaries.onDescriptionChanged({ userId: req.session.uid, refType: 'topic', refId: memberId, reason: 'updated' }); }
-      catch (_) { /* best effort */ }
-    }
-    responseBody.aiSummary = { pending: pendingSummary };
-  }
-  // Sichtbarer Fortschritt (Arbeitspaket M1/M2): additives Feld, kein
-  // Extra-Request für den Erledigt-Moment-Toast (siehe Architektur-Vertrag).
-  // Ein Thema (topics) hat KEINE Kind-Todos - jeder Abschluss ist laut
-  // fachlicher Entscheidung automatisch ein Meilenstein (siehe
-  // lib/momentum/completion.js).
-  if (doneChanged) {
-    try {
-      const offsetMinutes = momentumUtcOffsetMinutes(utcOffsetMinutes);
-      const { milestones } = momentum.applyTopicDoneChange(db, { topicId: t.id, userId: req.session.uid, done: !!done, topicTitle: title, now: nowDate });
-      const weeklyCompletedCount = momentum.weeklyCompletedCount(db, { userId: req.session.uid, utcOffsetMinutes: offsetMinutes, now: nowDate });
-      responseBody.momentum = { weeklyCompletedCount, milestones };
-    } catch (e) {
-      console.error('[momentum] topic completion hook failed:', e.message || e);
-    }
-  }
-  res.json(responseBody);
+  handleItemUpdate(req, res, { refType: 'topic', refId: t.id });
 });
 
 app.delete(`${A}/meetings/:id/topics/:tid`, requireAuth, (req, res) => {
@@ -823,29 +996,19 @@ app.delete(`${A}/meetings/:id/topics/:tid`, requireAuth, (req, res) => {
   const t = db.prepare('SELECT * FROM topics WHERE id=? AND meeting_id=?').get(req.params.tid, req.params.id);
   if (!t) return res.status(404).json({ error: 'Nicht gefunden' });
   if (topicArchivedGuard(res, t.id)) return;
-  db.prepare('DELETE FROM theme_links WHERE ref_type=? AND ref_id=?').run('topic', t.id);
-  try { summaries.deleteForRefs(db, req.session.uid, [{ refType: 'topic', refId: t.id }]); } catch (_) { /* best effort */ }
-  db.prepare('DELETE FROM topics WHERE id=?').run(t.id);
-  progress.deleteForRefs(db, [{ refType: 'topic', refId: t.id }]);
-  assignments.deleteForRefs(db, [{ refType: 'topic', refId: t.id }]);
-  // If only one group member remains, dissolve the group
-  if (t.group_id) {
-    const remaining = db.prepare('SELECT id FROM topics WHERE group_id=?').all(t.group_id);
-    if (remaining.length === 1) {
-      db.prepare('UPDATE topics SET group_id=NULL WHERE id=?').run(remaining[0].id);
-    }
-  }
-  res.json({ ok: true });
+  handleItemDelete(req, res, { refType: 'topic', refId: t.id });
 });
 
 // ── Todo routes ──────────────────────────────────────────────
-function parseTodo(t) {
-  return { id: t.id, title: t.title, description: t.description,
+function parseTodo(t, linkInfo = undefined) {
+  const base = { id: t.id, title: t.title, description: t.description,
            done: !!t.done, result: t.result, resultDate: t.result_date,
            snoozedUntil: t.snoozed_until || null,
            dueDate: t.due_date || null,
            isPrivate: !!t.is_private,
            sortOrder: t.sort_order, createdAt: t.created_at };
+  if (linkInfo !== undefined) base.linkInfo = linkInfo;
+  return base;
 }
 
 // Sortierung: zuerst nach Fälligkeit (frühestes oben, Todos ohne dueDate ganz unten),
@@ -860,30 +1023,8 @@ const TODOS_ORDER_SQL = `
 
 app.get(`${A}/todos`, requireAuth, (req, res) => {
   const rows = db.prepare(`SELECT * FROM todos WHERE user_id=? ${TODOS_ORDER_SQL}`).all(req.session.uid);
-  // Additive Progress-Anreicherung (Fortschrittsverlauf): EINE Batch-Query
-  // über summaryFor() für alle geladenen Todos (kein N+1).
-  const items = rows.map(t => ({
-    refType: 'todo', refId: t.id,
-    refCreatedAt: t.created_at, refUpdatedAt: t.updated_at,
-    refDone: !!t.done, refSnoozedUntil: t.snoozed_until || null,
-  }));
-  const progressMap = progress.summaryFor(db, req.session.uid, items);
-  // Additive KI-Zusammenfassungs-Anreicherung (Paket S3): EIN forRefs()-Aufruf
-  // für alle geladenen Todos (kein N+1), niemals ein KI-Aufruf hier.
-  const summaryItems = rows.map(t => ({ refType: 'todo', refId: t.id }));
-  const summarySettings = ai.loadSettings(db, req.session.uid);
-  const summaryMap = summaries.forRefs(db, req.session.uid, summaryItems, { settings: summarySettings, scheduler: summaryScheduler });
-  // Additive Zuständigkeits-Anreicherung (Ansprechpartner-Erweiterung,
-  // Arbeitspaket B3/B4): EIN contactsForRefs()-Aufruf für alle geladenen
-  // Todos (kein N+1), analog zum Progress-/KI-Zusammenfassungs-Muster oben.
-  const contactsMap = assignments.contactsForRefs(db, req.session.uid, items);
-  res.json(rows.map(t => {
-    const todo = parseTodo(t);
-    todo.progress = progressMap.get(`todo:${t.id}`) ?? null;
-    todo.aiSummary = summaryMap.get(`todo:${t.id}`) || NA_SUMMARY_PAIR;
-    todo.contacts = contactsMap.get(`todo:${t.id}`) ?? [];
-    return todo;
-  }));
+  const ser = serializeItemRows(req.session.uid, { todoRows: rows });
+  res.json(rows.map(t => ser.todos.get(t.id)));
 });
 
 app.post(`${A}/todos`, requireAuth, createLimiter, (req, res) => {
@@ -892,7 +1033,7 @@ app.post(`${A}/todos`, requireAuth, createLimiter, (req, res) => {
   if (!tok.ok) return fail(res, 400, 'INVALID_CLIENT_TOKEN', 'Ungültiges Client-Token.');
   if (handleClientTokenReplay(res, req.session.uid, tok.token, 'todo',
     (id) => db.prepare('SELECT * FROM todos WHERE id=? AND user_id=?').get(id, req.session.uid),
-    (row) => ({ ...parseTodo(row), aiSummary: { pending: false }, contacts: [] }))) return;
+    (row) => ({ ...parseTodo(row, linkInfoOfRow(req.session.uid, 'todo', row)), aiSummary: { pending: false }, contacts: [] }))) return;
   const { title, description='', dueDate, isPrivate, snoozedUntil } = body;
   if (!title?.trim()) return res.status(400).json({ error: 'Titel erforderlich' });
   if (String(title).length > MAX_TITLE) return res.status(400).json({ error: 'Titel zu lang' });
@@ -914,7 +1055,7 @@ app.post(`${A}/todos`, requireAuth, createLimiter, (req, res) => {
     if (tok.token && e && e.code === 'SQLITE_CONSTRAINT_PRIMARYKEY'
       && handleClientTokenReplay(res, req.session.uid, tok.token, 'todo',
         (rid) => db.prepare('SELECT * FROM todos WHERE id=? AND user_id=?').get(rid, req.session.uid),
-        (row) => ({ ...parseTodo(row), aiSummary: { pending: false }, contacts: [] }))) return;
+        (row) => ({ ...parseTodo(row, linkInfoOfRow(req.session.uid, 'todo', row)), aiSummary: { pending: false }, contacts: [] }))) return;
     throw e;
   }
   let pendingSummary = false;
@@ -924,7 +1065,8 @@ app.post(`${A}/todos`, requireAuth, createLimiter, (req, res) => {
   } catch (_) { /* best effort — Zusammenfassung darf das Anlegen nie verhindern */ }
   // Neuanlage: noch keine Zuständigkeiten möglich -> immer leeres Array
   // (konsistent mit der contactsForRefs()-Anreicherung in GET /todos).
-  res.status(201).json({ ...parseTodo(db.prepare('SELECT * FROM todos WHERE id=?').get(id)), aiSummary: { pending: pendingSummary }, contacts: [] });
+  const createdTodo = db.prepare('SELECT * FROM todos WHERE id=?').get(id);
+  res.status(201).json({ ...parseTodo(createdTodo, linkInfoOfRow(req.session.uid, 'todo', createdTodo)), aiSummary: { pending: pendingSummary }, contacts: [] });
 });
 
 app.put(`${A}/todos/reorder`, requireAuth, (req, res) => {
@@ -936,48 +1078,9 @@ app.put(`${A}/todos/reorder`, requireAuth, (req, res) => {
 });
 
 app.put(`${A}/todos/:id`, requireAuth, (req, res) => {
-  const t = db.prepare('SELECT * FROM todos WHERE id=? AND user_id=?').get(req.params.id, req.session.uid);
+  const t = db.prepare('SELECT id FROM todos WHERE id=? AND user_id=?').get(req.params.id, req.session.uid);
   if (!t) return res.status(404).json({ error: 'Nicht gefunden' });
-  const { title=t.title, description=t.description, done, result, resultDate, snoozedUntil, dueDate, isPrivate, utcOffsetMinutes } = req.body || {};
-  if (String(title).length > MAX_TITLE) return res.status(400).json({ error: 'Titel zu lang' });
-  if (snoozedUntil !== undefined && !isValidDate(snoozedUntil)) return res.status(400).json({ error: 'Ungültiges Schlafen-bis-Datum' });
-  if (dueDate !== undefined && !isValidDate(dueDate)) return res.status(400).json({ error: 'Ungültiges Fälligkeitsdatum' });
-  if (resultDate !== undefined && !isValidDate(resultDate)) return res.status(400).json({ error: 'Ungültiges Ergebnis-Datum' });
-  const cleanDesc = stripUnsafeHtml(description);
-  const descriptionChanged = cleanDesc !== t.description;
-  const doneChanged = done !== undefined && !!done !== !!t.done;
-  const nowDate = new Date();
-  db.prepare('UPDATE todos SET title=?,description=?,done=?,result=?,result_date=?,snoozed_until=?,due_date=?,is_private=?,updated_at=? WHERE id=?').run(
-    title, cleanDesc, done !== undefined ? (done?1:0) : t.done,
-    stripUnsafeHtml(result ?? t.result), resultDate ?? t.result_date,
-    snoozedUntil !== undefined ? (snoozedUntil || '') : t.snoozed_until,
-    dueDate !== undefined ? (dueDate || '') : t.due_date,
-    isPrivate !== undefined ? (isPrivate ? 1 : 0) : t.is_private,
-    nowDate.toISOString(),
-    t.id);
-  const responseBody = { ok: true };
-  if (descriptionChanged) {
-    let pendingSummary = false;
-    try {
-      const r = summaries.onDescriptionChanged({ userId: req.session.uid, refType: 'todo', refId: t.id, reason: 'updated' });
-      pendingSummary = !!(r && r.enqueued);
-    } catch (_) { /* best effort */ }
-    responseBody.aiSummary = { pending: pendingSummary };
-  }
-  // Sichtbarer Fortschritt (Arbeitspaket M1/M2): additives Feld, kein
-  // Extra-Request für den Erledigt-Moment-Toast (siehe Architektur-Vertrag).
-  // Läuft NACH dem obigen UPDATE, damit der `done`-Zustand bereits final ist.
-  if (doneChanged) {
-    try {
-      const offsetMinutes = momentumUtcOffsetMinutes(utcOffsetMinutes);
-      const { milestones } = momentum.applyTodoDoneChange(db, { todoId: t.id, userId: req.session.uid, done: !!done, now: nowDate });
-      const weeklyCompletedCount = momentum.weeklyCompletedCount(db, { userId: req.session.uid, utcOffsetMinutes: offsetMinutes, now: nowDate });
-      responseBody.momentum = { weeklyCompletedCount, milestones };
-    } catch (e) {
-      console.error('[momentum] todo completion hook failed:', e.message || e);
-    }
-  }
-  res.json(responseBody);
+  handleItemUpdate(req, res, { refType: 'todo', refId: t.id });
 });
 
 // Setzt die Topic-Zuordnungen eines Todos atomar (ersetzt alle bisherigen
@@ -1000,10 +1103,12 @@ app.put(`${A}/todos/:id/themes`, requireAuth, (req, res) => {
   const droppedCount = requestedThemeIds.length - appliedThemeIds.length;
 
   const now = new Date().toISOString();
+  // Topic-Zuordnungen haengen am Anker des Items (Verlinkungskonzept).
+  const c = links.canonicalRef(db, { refType: 'todo', refId: t.id });
   db.transaction(() => {
-    db.prepare(`DELETE FROM theme_links WHERE ref_type='todo' AND ref_id=?`).run(t.id);
+    db.prepare('DELETE FROM theme_links WHERE ref_type=? AND ref_id=?').run(c.refType, c.refId);
     const ins = db.prepare('INSERT INTO theme_links(id,theme_id,ref_type,ref_id,created_at) VALUES (?,?,?,?,?)');
-    for (const themeId of appliedThemeIds) ins.run(uid(), themeId, 'todo', t.id, now);
+    for (const themeId of appliedThemeIds) ins.run(uid(), themeId, c.refType, c.refId, now);
   })();
   res.json({ ok: true, appliedThemeIds, droppedCount });
 });
@@ -1011,12 +1116,7 @@ app.put(`${A}/todos/:id/themes`, requireAuth, (req, res) => {
 app.delete(`${A}/todos/:id`, requireAuth, (req, res) => {
   const t = db.prepare('SELECT id FROM todos WHERE id=? AND user_id=?').get(req.params.id, req.session.uid);
   if (!t) return res.status(404).json({ error: 'Nicht gefunden' });
-  db.prepare('DELETE FROM theme_links WHERE ref_type=? AND ref_id=?').run('todo', t.id);
-  try { summaries.deleteForRefs(db, req.session.uid, [{ refType: 'todo', refId: t.id }]); } catch (_) { /* best effort */ }
-  db.prepare('DELETE FROM todos WHERE id=?').run(t.id);
-  progress.deleteForRefs(db, [{ refType: 'todo', refId: t.id }]);
-  assignments.deleteForRefs(db, [{ refType: 'todo', refId: t.id }]);
-  res.json({ ok: true });
+  handleItemDelete(req, res, { refType: 'todo', refId: t.id });
 });
 
 // ── Theme routes ─────────────────────────────────────────────
@@ -1178,11 +1278,15 @@ app.post(`${A}/themes/:id/links`, requireAuth, (req, res) => {
   // sonst könnte ein Nutzer fremde Todos/Themen/Kontakte an sein eigenes Topic hängen.
   if (!ownsRef(req.session.uid, refType, refId)) return res.status(404).json({ error: 'Nicht gefunden' });
   if (refType === 'topic' && topicArchivedGuard(res, refId)) return;
+  // Verlinkungskonzept: Topic-Zuordnungen haengen am Anker des Items.
+  const c = (refType === 'topic' || refType === 'todo')
+    ? links.canonicalRef(db, { refType, refId })
+    : { refType, refId };
   try {
     const id = uid();
     db.prepare('INSERT INTO theme_links(id,theme_id,ref_type,ref_id,created_at) VALUES (?,?,?,?,?)')
-      .run(id, t.id, refType, refId, new Date().toISOString());
-    res.status(201).json({ id, themeId: t.id, refType, refId });
+      .run(id, t.id, c.refType, c.refId, new Date().toISOString());
+    res.status(201).json({ id, themeId: t.id, refType: c.refType, refId: c.refId });
   } catch(e) {
     if (e.message.includes('UNIQUE')) return res.status(409).json({ error: 'Bereits verknüpft' });
     throw e;
@@ -1213,41 +1317,47 @@ app.get(`${A}/themes/:id/todos`, requireAuth, (req, res) => {
     db.prepare(`SELECT id,title FROM themes WHERE id IN (${themeIds.map(()=>'?').join(',')})`).all(...themeIds)
       .map(r => [r.id, r])
   );
-  const links = db.prepare(
-    `SELECT * FROM theme_links WHERE ref_type='todo' AND theme_id IN (${themeIds.map(()=>'?').join(',')})`
+  // Verlinkungskonzept: theme_links haengen am ANKER des Items. Ist der Anker
+  // ein Thema, gehoert die todos-Ablage desselben Items trotzdem hierher.
+  const themeLinks = db.prepare(
+    `SELECT * FROM theme_links WHERE ref_type IN ('todo','topic') AND theme_id IN (${themeIds.map(()=>'?').join(',')})`
   ).all(...themeIds);
-  const seen = new Map(); // todoId -> { todo, originThemeId } — first match wins (direct link preferred)
-  for (const l of links) {
-    if (seen.has(l.ref_id) && l.theme_id === t.id) continue;
-    if (!seen.has(l.ref_id) || l.theme_id === t.id) seen.set(l.ref_id, l.theme_id);
+  const anchorTopicIds = [...new Set(themeLinks.filter(l => l.ref_type === 'topic').map(l => l.ref_id))];
+  const todoByAnchorTopic = new Map(); // anchorTopicId -> [todoId]
+  if (anchorTopicIds.length) {
+    const rows = db.prepare(
+      `SELECT tp.id AS anchor_id, td.id AS todo_id
+         FROM topics tp
+         JOIN items i ON i.id = tp.item_id AND i.anchor_ref_type = 'topic' AND i.anchor_ref_id = tp.id
+         JOIN todos td ON td.item_id = tp.item_id AND td.user_id = ?
+        WHERE tp.id IN (${anchorTopicIds.map(()=>'?').join(',')})`
+    ).all(req.session.uid, ...anchorTopicIds);
+    for (const r of rows) {
+      if (!todoByAnchorTopic.has(r.anchor_id)) todoByAnchorTopic.set(r.anchor_id, []);
+      todoByAnchorTopic.get(r.anchor_id).push(r.todo_id);
+    }
+  }
+  const seen = new Map(); // todoId -> originThemeId — first match wins (direct link preferred)
+  for (const l of themeLinks) {
+    const todoRefs = l.ref_type === 'todo' ? [l.ref_id] : (todoByAnchorTopic.get(l.ref_id) || []);
+    for (const todoId of todoRefs) {
+      if (seen.has(todoId) && l.theme_id === t.id) continue;
+      if (!seen.has(todoId) || l.theme_id === t.id) seen.set(todoId, l.theme_id);
+    }
   }
   const todoIds = [...seen.keys()];
   if (!todoIds.length) return res.json([]);
   const todos = db.prepare(
     `SELECT * FROM todos WHERE user_id=? AND id IN (${todoIds.map(()=>'?').join(',')}) ${TODOS_ORDER_SQL}`
   ).all(req.session.uid, ...todoIds);
-  // Additive Progress-Anreicherung (Fortschrittsverlauf): EINE Batch-Query
-  // über summaryFor() für alle geladenen Todos (kein N+1).
-  const progressItems = todos.map(td => ({
-    refType: 'todo', refId: td.id,
-    refCreatedAt: td.created_at, refUpdatedAt: td.updated_at,
-    refDone: !!td.done, refSnoozedUntil: td.snoozed_until || null,
-  }));
-  const progressMap = progress.summaryFor(db, req.session.uid, progressItems);
-  // Additive KI-Zusammenfassungs-Anreicherung (Paket S3): EIN forRefs()-Aufruf
-  // für alle geladenen Todos (kein N+1), niemals ein KI-Aufruf hier.
-  const summaryItems = todos.map(td => ({ refType: 'todo', refId: td.id }));
-  const summarySettings = ai.loadSettings(db, req.session.uid);
-  const summaryMap = summaries.forRefs(db, req.session.uid, summaryItems, { settings: summarySettings, scheduler: summaryScheduler });
+  const ser = serializeItemRows(req.session.uid, { todoRows: todos });
   res.json(todos.map(td => {
     const originThemeId = seen.get(td.id);
     const origin = themesById.get(originThemeId);
     return {
-      ...parseTodo(td),
+      ...ser.todos.get(td.id),
       originThemeId,
       originThemeTitle: originThemeId === t.id ? null : (origin ? origin.title : null),
-      progress: progressMap.get(`todo:${td.id}`) ?? null,
-      aiSummary: summaryMap.get(`todo:${td.id}`) || NA_SUMMARY_PAIR,
     };
   }));
 });
@@ -1550,19 +1660,62 @@ app.get(`${A}/search`, requireAuth, (req, res) => {
     db, [...meetingIdsToCheck].map(id => ({ refType: 'meeting', refId: id }))
   );
 
-  res.json(rows.map(r => {
+  // Verlinkungskonzept: Treffer topic/todo werden je Item zusammengefasst
+  // (bester Rang = erster Treffer). Repraesentant = erste nicht archivierte
+  // Ablage in LinkInfo-Reihenfolge (todos, aktive Meetings, archivierte),
+  // OHNE Vorrang der getroffenen Ablage. linkInfo additiv (isCurrent = Repraesentant).
+  const hitRefs = rows.filter(r => r.ref_type === 'topic' || r.ref_type === 'todo')
+    .map(r => ({ refType: r.ref_type, refId: r.ref_id }));
+  const infoMap = hitRefs.length ? links.linkInfoFor(db, req.session.uid, hitRefs) : new Map();
+  const itemSeen = new Set();
+  const placementRank = (p) => (p.location === 'todos' ? 0 : p.archived ? 2 : 1);
+  function representative(info) {
+    const sorted = info.placements.map((p, idx) => ({ p, idx }))
+      .sort((a, b) => (placementRank(a.p) - placementRank(b.p)) || (a.idx - b.idx)).map(x => x.p);
+    let natural = sorted;
+    // Mehrere aktive Meeting-Ablagen: Reihenfolge nach Meeting-Sortierung exakt
+    // ueber placementsOf (ohne isCurrent-Bias) bestimmen.
+    if (info.id && sorted.filter(p => !p.archived && p.location === 'meeting').length > 1) {
+      natural = links.placementsOf(db, req.session.uid, info.id);
+    }
+    const rep = natural.find(p => !p.archived) || natural[0];
+    const placements = [rep, ...natural.filter(p => p !== rep)]
+      .map(p => ({ ...p, isCurrent: p.refType === rep.refType && p.refId === rep.refId }));
+    return { rep, linkInfo: { ...info, placements } };
+  }
+
+  const out = [];
+  for (const r of rows) {
     if (r.ref_type === 'meeting') {
-      return { type: r.ref_type, id: r.ref_id, archived: meetingFlags.get(`meeting:${r.ref_id}`) === true };
+      out.push({ type: r.ref_type, id: r.ref_id, archived: meetingFlags.get(`meeting:${r.ref_id}`) === true });
+      continue;
+    }
+    if (r.ref_type === 'topic' || r.ref_type === 'todo') {
+      const info = infoMap.get(`${r.ref_type}:${r.ref_id}`);
+      if (info && info.placements.length) {
+        const key = info.id || `${r.ref_type}:${r.ref_id}`;
+        if (itemSeen.has(key)) continue; // Dedupe je Item
+        itemSeen.add(key);
+        const { rep, linkInfo } = representative(info);
+        if (rep.refType === 'topic') {
+          out.push({ type: 'topic', id: rep.refId, meetingId: rep.meetingId, archived: !!rep.archived, linkInfo });
+        } else {
+          out.push({ type: 'todo', id: rep.refId, archived: false, linkInfo });
+        }
+        continue;
+      }
     }
     if (r.ref_type === 'topic') {
       const meetingId = topicMeetingMap.get(r.ref_id) || null;
-      return {
+      out.push({
         type: r.ref_type, id: r.ref_id, meetingId,
         archived: meetingId ? meetingFlags.get(`meeting:${meetingId}`) === true : false,
-      };
+      });
+      continue;
     }
-    return { type: r.ref_type, id: r.ref_id, archived: false };
-  }));
+    out.push({ type: r.ref_type, id: r.ref_id, archived: false });
+  }
+  res.json(out);
 });
 
 // ── User routes (admin only) ─────────────────────────────────
@@ -1623,6 +1776,10 @@ function isRefReadOnly(refType, refId) {
   return refType === 'topic' && !!archive.isTopicArchived(db, refId);
 }
 
+// Verlinkungskonzept: Aufloesung Ablage -> Anker-Ref (Kind-Daten-Module).
+const canonicalRefFn = (t, id) => links.canonicalRef(db, { refType: t, refId: id });
+const canonicalRefsFn = (refs) => links.canonicalRefs(db, refs);
+
 // `ownsRef` wird weiter unten (Stack-Layer, Paket "Erweiterung v1.1 Phase 2")
 // als function-Deklaration definiert und ist dank Hoisting hier bereits nutzbar.
 app.use(A, summaries.createSummaryRouter({
@@ -1630,6 +1787,8 @@ app.use(A, summaries.createSummaryRouter({
   requireAuth,
   ownsRef,
   isRefReadOnly,
+  canonicalRef: canonicalRefFn,
+  canonicalRefs: canonicalRefsFn,
   scheduler: summaryScheduler,
   aiSettingsLoader: ai.loadSettings,
   now: () => new Date(),
@@ -1692,6 +1851,7 @@ app.post(`${A}/ai/meeting/:id/brief`, requireAuth, async (req, res) => {
       db, userId: req.session.uid, settings: s, encryptionKey,
       meetingId: req.params.id,
       confirmed: req.query.confirm === 'true',
+      itemLevel: true,
     });
     res.json(r);
   } catch (e) { aiErr(res, e); }
@@ -1702,7 +1862,7 @@ app.post(`${A}/ai/meeting/:id/capture`, requireAuth, async (req, res) => {
     const s = ai.loadSettings(db, req.session.uid);
     const body = req.body || {};
     if (body.apply_now) {
-      const created = ai.applyCapture(db, req.session.uid, req.params.id, body.apply_now);
+      const created = ai.applyCapture(db, req.session.uid, req.params.id, body.apply_now, { itemLevel: true });
       return res.json({ created });
     }
     const r = await ai.captureMeeting({
@@ -1782,6 +1942,7 @@ app.get(`${A}/ai/digest/weekly`, requireAuth, async (req, res) => {
     const r = await ai.weeklyDigest({
       db, userId: req.session.uid, settings: s, encryptionKey,
       confirmed: req.query.confirm === 'true',
+      itemLevel: true,
       force: false,
     });
     res.json(r);
@@ -1793,6 +1954,7 @@ app.post(`${A}/ai/digest/weekly`, requireAuth, async (req, res) => {
     const r = await ai.weeklyDigest({
       db, userId: req.session.uid, settings: s, encryptionKey,
       confirmed: req.query.confirm === 'true',
+      itemLevel: true,
       force: true,
     });
     res.json(r);
@@ -1814,6 +1976,7 @@ app.post(`${A}/ai/insights/cross-meeting/:meetingId`, requireAuth, async (req, r
       db, userId: req.session.uid, settings: s, encryptionKey,
       meetingId: req.params.meetingId,
       confirmed: req.query.confirm === 'true',
+      itemLevel: true,
     });
     res.json(r);
   } catch (e) { aiErr(res, e); }
@@ -1828,7 +1991,7 @@ app.delete(`${A}/ai/insights/cross-meeting/:meetingId/:artifactId`, requireAuth,
 app.get(`${A}/ai/insights/drift`, requireAuth, (req, res) => {
   const s = ai.loadSettings(db, req.session.uid);
   const driftDays = (s && s.drift_days) || 21;
-  res.json({ drifted: ai.driftDetection(db, req.session.uid, driftDays), drift_days: driftDays });
+  res.json({ drifted: ai.driftDetection(db, req.session.uid, driftDays, { itemLevel: true }), drift_days: driftDays });
 });
 
 // ── KI-Zusammenfassung beim Einfügen von Links ───────────────
@@ -2135,9 +2298,12 @@ app.post(`${A}/stack/push`, requireAuth, (req, res) => {
   if (!ownsRef(req.session.uid, refType, refId)) return res.status(404).json({ error: 'Referenz nicht gefunden' });
   if (refType === 'topic' && topicArchivedGuard(res, refId)) return;
 
+  // Verlinkungskonzept: Frames liegen am Anker des Items ("liegt schon auf
+  // dem Stack" gilt damit fuer das ganze Item, nicht je Ablage).
+  const canonRef = links.canonicalRef(db, { refType, refId });
   const dup = db.prepare(
     'SELECT id FROM stack_frames WHERE user_id=? AND ref_type=? AND ref_id=? AND popped_at IS NULL'
-  ).get(req.session.uid, refType, refId);
+  ).get(req.session.uid, canonRef.refType, canonRef.refId);
   if (dup) return res.status(409).json({ error: 'Referenz ist bereits in einem offenen Frame', code: 'conflict_existing', frame_id: dup.id });
 
   // Current top = parent of the new frame
@@ -2151,12 +2317,12 @@ app.post(`${A}/stack/push`, requireAuth, (req, res) => {
   const pushedAt = new Date().toISOString();
   db.prepare(
     'INSERT INTO stack_frames(id,user_id,ref_type,ref_id,next_step_note,pushed_at,parent_frame_id) VALUES (?,?,?,?,?,?,?)'
-  ).run(id, req.session.uid, refType, refId, note, pushedAt, parentId);
+  ).run(id, req.session.uid, canonRef.refType, canonRef.refId, note, pushedAt, parentId);
 
   // Story 5: "Nächster Schritt" im Zielbild/Fortschrittsverlauf spiegelt die
   // Stack-Notiz (progress_meta ist die persistente Quelle, die auch nach dem
   // Pop erhalten bleibt — siehe pop-Handler unten).
-  progress.setNextStep(db, req.session.uid, refType, refId, note, pushedAt);
+  progress.setNextStep(db, req.session.uid, canonRef.refType, canonRef.refId, note, pushedAt);
 
   const frame = db.prepare('SELECT * FROM stack_frames WHERE id=?').get(id);
   const newDepth = ordered.length + 1;
@@ -2199,37 +2365,34 @@ function applyDoneResolution(db, userId, f, { result, resultDate }) {
   const applied = {};
   const date = resultDate || new Date().toISOString().slice(0, 10);
   const nowIso = new Date().toISOString();
-  if (f.ref_type === 'topic') {
-    const upd = db.prepare('UPDATE topics SET done=1, result=COALESCE(?, result), result_date=COALESCE(?, result_date), updated_at=? WHERE id=?')
-      .run(result != null ? stripUnsafeHtml(String(result)) : null,
-           result != null ? date : null,
-           nowIso,
-           f.ref_id);
-    applied.topicDone = upd.changes === 1;
-    if (result != null) applied.resultSaved = true;
-  } else if (f.ref_type === 'todo') {
-    const upd = db.prepare('UPDATE todos SET done=1, result=COALESCE(?, result), result_date=COALESCE(?, result_date), updated_at=? WHERE id=? AND user_id=?')
-      .run(result != null ? stripUnsafeHtml(String(result)) : null,
-           result != null ? date : null,
-           nowIso,
-           f.ref_id, userId);
-    applied.todoDone = upd.changes === 1;
-    if (result != null) applied.resultSaved = true;
-  }
+  // Verlinkungskonzept (A-ARCH-2): der Stack kennt keinen Ablageort -> bei
+  // verknuepftem Item "ueberall erledigen" (archivierte Ablagen bleiben unberuehrt).
+  const r = links.applyUpdate(db, {
+    userId, ref: { refType: f.ref_type, refId: f.ref_id },
+    shared: {},
+    state: {
+      done: true,
+      result: result != null ? stripUnsafeHtml(String(result)) : undefined,
+      resultDate: result != null ? date : undefined,
+    },
+    scope: 'everywhere', nowIso, childOps,
+  });
+  const ok = r.ok === true;
+  if (f.ref_type === 'topic') applied.topicDone = ok;
+  else if (f.ref_type === 'todo') applied.todoDone = ok;
+  if (ok && result != null) applied.resultSaved = true;
   return applied;
 }
 
 // Resolution 'snoozed': verschiebt das referenzierte Topic/Todo auf ein
-// Schlafen-bis-Datum. Liefert die `applied`-Teilmenge.
+// Schlafen-bis-Datum (gemeinsames Feld -> an allen Ablagen). Liefert die `applied`-Teilmenge.
 function applySnoozedResolution(db, userId, f, { snoozedUntil }) {
   const applied = {};
   const until = snoozedUntil || defaultSnoozeUntilTomorrow();
-  if (f.ref_type === 'topic') {
-    const upd = db.prepare('UPDATE topics SET snoozed_until=? WHERE id=?').run(until, f.ref_id);
-    if (upd.changes === 1) applied.snoozedUntil = until;
-  } else if (f.ref_type === 'todo') {
-    const upd = db.prepare('UPDATE todos SET snoozed_until=? WHERE id=? AND user_id=?').run(until, f.ref_id, userId);
-    if (upd.changes === 1) applied.snoozedUntil = until;
+  const ref = { refType: f.ref_type, refId: f.ref_id };
+  if ((ref.refType === 'topic' || ref.refType === 'todo') && links.loadRow(db, userId, ref)) {
+    links.writeShared(db, { ref, patch: { snoozedUntil: until }, nowIso: new Date().toISOString() });
+    applied.snoozedUntil = until;
   }
   return applied;
 }
@@ -2376,6 +2539,14 @@ function defaultSnoozeUntilTomorrow() {
 const ALLOWED_REF_TYPES = new Set(['topic', 'todo', 'knowledge_page']);
 const MAX_FILE_SIZE     = 50 * 1024 * 1024; // 50 MB
 
+// Verlinkungskonzept: Anhaenge haengen am ANKER des Items; Ownership/Archiv-
+// Guard gelten fuer den angefragten Ref (knowledge_page bleibt unveraendert).
+function attachmentRef(refType, refId) {
+  return (refType === 'topic' || refType === 'todo')
+    ? links.canonicalRef(db, { refType, refId })
+    : { refType, refId };
+}
+
 function checkAttachmentOwnership(refType, refId, uid) {
   if (refType === 'todo') {
     return !!db.prepare('SELECT 1 FROM todos WHERE id=? AND user_id=?').get(refId, uid);
@@ -2412,11 +2583,12 @@ app.post(`${A}/attachments/:refType/:refId`, requireAuth,
     if (!req.body || !Buffer.isBuffer(req.body) || req.body.length === 0)
       return res.status(400).json({ error: 'Keine Dateidaten' });
 
+    const target = attachmentRef(refType, refId);
     fs.writeFileSync(filePath, req.body);
     const id = uid();
     db.prepare(
       'INSERT INTO attachments(id,user_id,ref_type,ref_id,filename,stored_as,mime_type,size,created_at) VALUES (?,?,?,?,?,?,?,?,?)'
-    ).run(id, req.session.uid, refType, refId, origName, storedAs, mimeType, req.body.length, new Date().toISOString());
+    ).run(id, req.session.uid, target.refType, target.refId, origName, storedAs, mimeType, req.body.length, new Date().toISOString());
 
     res.status(201).json(parseAttachment(db.prepare('SELECT * FROM attachments WHERE id=?').get(id)));
   }
@@ -2451,7 +2623,8 @@ app.get(`${A}/attachments/:refType/:refId`, requireAuth, (req, res) => {
   if (!ALLOWED_REF_TYPES.has(refType)) return res.status(400).json({ error: 'Ungültiger Typ' });
   if (!checkAttachmentOwnership(refType, refId, req.session.uid))
     return res.status(404).json({ error: 'Nicht gefunden' });
-  res.json(db.prepare('SELECT * FROM attachments WHERE ref_type=? AND ref_id=? ORDER BY created_at').all(refType, refId).map(parseAttachment));
+  const target = attachmentRef(refType, refId);
+  res.json(db.prepare('SELECT * FROM attachments WHERE ref_type=? AND ref_id=? ORDER BY created_at').all(target.refType, target.refId).map(parseAttachment));
 });
 
 // Delete
@@ -2585,6 +2758,7 @@ require('./graph')(app, {
   fail,
   htmlToText,
   apiBase: A,
+  itemLevel: true,
   NODE_TYPES: ['theme', 'knowledge', 'todo', 'topic', 'contact'],
 });
 
@@ -2594,6 +2768,7 @@ require('./export')(app, {
   requireAuth,
   fail,
   apiBase: A,
+  itemLevel: true,
 });
 
 // ── Progress-API (Zielbild/Fortschrittsverlauf, Arbeitspaket S1/S2) ──
@@ -2609,6 +2784,7 @@ app.use(`${A}/progress`, progress.createProgressRouter({
   ownsRef,
   getLatestFrameId,
   isRefReadOnly,
+  canonicalRef: canonicalRefFn,
   now: () => new Date(),
   // Paket S3: löst die ereignisgetriebene KI-Fortschritts-Zusammenfassung aus,
   // synchron/wurffrei, niemals awaited (siehe lib/summaries/service.js).
@@ -2631,6 +2807,32 @@ app.use(`${A}/archive`, archive.createArchiveRouter({
   fail,
   buildFtsQuery: buildFts5Query,
   uploadsDir: UPLOADS_DIR,
+  now: () => new Date(),
+  // Verlinkungskonzept: vorgebundene Closures (childOps bereits gebunden), alles-oder-nichts.
+  links: {
+    detachPlacements: (d, refs) => links.detachPlacements(d, refs, { childOps }),
+    reanchorAwayFromMeeting: (d, mid) => links.reanchorAwayFromMeeting(d, mid, { childOps }),
+    classifyForRemoval: (d, refs) => links.classifyForRemoval(d, refs),
+  },
+  enrichTopics: enrichArchiveTopics,
+}));
+
+// ── Links-API (Verlinken/Kopieren/Loesen, Verlinkungskonzept B1) ──
+// Pfade relativ ('/items/:refType/:refId/placements|unlink') -> direkt unter `A`.
+app.use(A, links.createLinksRouter({
+  db,
+  requireAuth,
+  createLimiter,
+  fail,
+  ownsRef,
+  isPlacementArchived: (ref) => ref.refType === 'topic' && !!archive.isTopicArchived(db, ref.refId),
+  replay: handleClientTokenReplay,
+  clientIdem,
+  childOps,
+  serializeRows: serializeRefs,
+  onItemCompletionChanged: ({ anchorRef, done, nowIso }) => {
+    momentum.syncItemCompletion(db, { anchorRef, done: !!done, now: nowIso });
+  },
   now: () => new Date(),
 }));
 
@@ -2687,6 +2889,8 @@ app.use(A, assignments.createAssignmentsRouter({
   requireAuth,
   ownsRef,
   isRefReadOnly,
+  canonicalRef: canonicalRefFn,
+  itemLevelStatus: true,
   now: () => new Date().toISOString(),
   fail,
 }));
@@ -2709,7 +2913,17 @@ app.use(`${A}/backup`, backup.createBackupRouter({
   requireAdmin,
   backupsDir: BACKUPS_DIR,
   sessionStore,
-  rebuildSearchIndex,
+  // Nach JEDEM Restore (auch im Revert-Pfad): Suchindex + Verlinkungs-Reparatur
+  // (Alt-Backups mit group_id/is_todo, veraltete items). Reparatur ist idempotent.
+  rebuildSearchIndex: (d) => {
+    rebuildSearchIndex(d);
+    try {
+      const rep = linksMigrate.repairAfterRestore(d, { childOps, now: () => new Date() });
+      removeStoredFiles(rep && rep.storedFiles);
+    } catch (e) {
+      console.error('[links] repair after restore failed:', e && e.message ? e.message : e);
+    }
+  },
   now: () => new Date(),
 }));
 

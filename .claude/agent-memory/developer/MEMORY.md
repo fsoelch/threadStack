@@ -127,3 +127,4 @@
   /tmp/<beliebig>` als Workaround, damit Build+xcresult in einen
   garantiert schreibbaren Pfad geschrieben werden.
 - [Offline P2 Basis](project_offline_p2_base.md) — nonisolated-Store, Allowlist ohne Regex, Test-Setup, flakey Suiten
+- [Links B5 Server-Wiring](project_links_b5_wiring.md) — serializeItemRows/handleItemUpdate, dev-DB-Pfad, Test- und Tool-Fallstricke
