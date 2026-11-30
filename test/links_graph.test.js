@@ -12,7 +12,7 @@ const { runLinksSchemaMigrations } = require('../lib/links/schema');
 
 const NOW = '2026-01-01T00:00:00.000Z';
 
-function buildDb({ links = true } = {}) {
+function buildDb() {
   const db = new Database(':memory:');
   db.exec(`
     CREATE TABLE users(id TEXT PRIMARY KEY, username TEXT);
@@ -28,7 +28,7 @@ function buildDb({ links = true } = {}) {
     CREATE TABLE graph_node_positions(user_id TEXT NOT NULL, node_type TEXT NOT NULL, node_id TEXT NOT NULL, x REAL, y REAL, updated_at TEXT, PRIMARY KEY(user_id, node_type, node_id));
   `);
   archiveLib.runArchiveMigrations(db);
-  if (links) runLinksSchemaMigrations(db);
+  runLinksSchemaMigrations(db);
   db.prepare("INSERT INTO users VALUES ('u1','u')").run();
   db.prepare("INSERT INTO meetings VALUES ('m1','u1','M1',?)").run(NOW);
   db.prepare("INSERT INTO meetings VALUES ('m2','u1','M2',?)").run(NOW);
@@ -36,7 +36,7 @@ function buildDb({ links = true } = {}) {
   return db;
 }
 
-function buildApp(db) {
+function buildApp(db, itemLevel = true) {
   const app = express();
   app.use(express.json());
   app.use((req, res, next) => { req.session = { uid: 'u1' }; next(); });
@@ -44,13 +44,13 @@ function buildApp(db) {
     db, requireAuth: (q, s, n) => n(), uid: (req) => req.session.uid,
     ownsRef: () => true, themeDescendantIds: (id) => [id],
     fail: (res, status, code, msg) => res.status(status).json({ error: msg, code }),
-    htmlToText: (h) => String(h || ''), NODE_TYPES: ['theme', 'knowledge', 'todo', 'topic', 'contact'],
+    htmlToText: (h) => String(h || ''), itemLevel, NODE_TYPES: ['theme', 'knowledge', 'todo', 'topic', 'contact'],
   });
   return app;
 }
 
-async function nodes(db) {
-  const r = await request(buildApp(db)).get('/api/graph');
+async function nodes(db, itemLevel = true) {
+  const r = await request(buildApp(db, itemLevel)).get('/api/graph');
   assert.equal(r.status, 200);
   return r.body.nodes;
 }
@@ -99,9 +99,9 @@ test('Graph: Todo-Anker folgt Item-Ebene; eigenstaendige Eintraege unveraendert'
   assert.equal(ns.find((x) => x.id === 't2').done, true);
 });
 
-test('Graph ohne Links-Schema: bisheriges done der Zeile', async () => {
-  const db = buildDb({ links: false });
+test('Graph itemLevel=false: bisheriges done der Zeile', async () => {
+  const db = buildDb();
   db.prepare("INSERT INTO topics(id,meeting_id,title,done,created_at) VALUES ('a','m1','Item',1,?)").run(NOW);
   db.prepare("INSERT INTO theme_links VALUES ('l1','th1','topic','a',?)").run(NOW);
-  assert.equal((await nodes(db)).find((x) => x.id === 'a').done, true);
+  assert.equal((await nodes(db, false)).find((x) => x.id === 'a').done, true);
 });

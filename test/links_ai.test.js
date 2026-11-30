@@ -23,7 +23,11 @@ async function boot(t) {
     confirm_threshold_cents: 10_000,
   });
   const mockProvider = require('../ai/providers/mock');
-  return { app, db, mockProvider, ...fx };
+  const ai = require('../ai');
+  const call = (fn, extra) => ai[fn]({
+    db, userId: fx.admin.id, settings: ai.loadSettings(db, fx.admin.id), encryptionKey: null, itemLevel: true, ...extra,
+  });
+  return { app, db, mockProvider, call, ...fx };
 }
 
 function addMeeting(db, userId, id, title) {
@@ -40,7 +44,7 @@ function addItem(db, userId, id, anchorType, anchorId) {
 function count(haystack, needle) { return haystack.split(needle).length - 1; }
 
 test('Briefing: verknuepfte Ablagen in anderen aktiven Meetings erscheinen, archivierte nicht', async (t) => {
-  const { db, admin, agent, meetingId, mockProvider } = await boot(t);
+  const { db, admin, call, meetingId, mockProvider } = await boot(t);
   addMeeting(db, admin.id, 'm2', 'Meeting-Zwei');
   addMeeting(db, admin.id, 'm3', 'Meeting-Drei');
   addItem(db, admin.id, 'i1', 'topic', 'ta');
@@ -49,27 +53,25 @@ test('Briefing: verknuepfte Ablagen in anderen aktiven Meetings erscheinen, arch
   addTopic(db, { id: 'tc', meetingId: 'm3', title: 'Verlinktes Thema', itemId: 'i1' });
   archiveLib.archive(db, admin.id, 'meeting', 'm3', new Date().toISOString());
 
-  const r = await agent.post(`/api/ai/meeting/${meetingId}/brief`);
-  assert.equal(r.status, 200, JSON.stringify(r.body));
+  await call('briefMeeting', { meetingId });
   const prompt = mockProvider.getLastCall().user;
   assert.match(prompt, /Meeting-Zwei: Verlinktes Thema/);
   assert.doesNotMatch(prompt, /Meeting-Drei/);
 });
 
 test('Briefing: fremdes Nutzer-Meeting mit gleicher item_id leakt nicht', async (t) => {
-  const { db, admin, agent, meetingId, mockProvider } = await boot(t);
+  const { db, admin, call, meetingId, mockProvider } = await boot(t);
   db.prepare("INSERT INTO users(id,username,password_hash,role,created_at) VALUES ('u-x','x','h','user',?)").run(OLD);
   addMeeting(db, 'u-x', 'mx', 'Fremd-Meeting');
   addItem(db, admin.id, 'i1', 'topic', 'ta');
   addTopic(db, { id: 'ta', meetingId, title: 'Thema', itemId: 'i1' });
   addTopic(db, { id: 'tx', meetingId: 'mx', title: 'Geheim', itemId: 'i1' });
-  const r = await agent.post(`/api/ai/meeting/${meetingId}/brief`);
-  assert.equal(r.status, 200);
+  await call('briefMeeting', { meetingId });
   assert.doesNotMatch(mockProvider.getLastCall().user, /Fremd-Meeting|Geheim/);
 });
 
 test('Cross-Meeting: Item in drei Meetings geht nur einmal an den Provider, nicht gegen sich selbst', async (t) => {
-  const { db, admin, agent, meetingId, mockProvider } = await boot(t);
+  const { db, admin, call, meetingId, mockProvider } = await boot(t);
   addMeeting(db, admin.id, 'm2', 'Zwei');
   addMeeting(db, admin.id, 'm3', 'Drei');
   // Item X in M1 (diese) + M2 + M3; Item Y nur in M2 + M3 (Anker M3); Z einzeln in M2
@@ -82,8 +84,7 @@ test('Cross-Meeting: Item in drei Meetings geht nur einmal an den Provider, nich
   addTopic(db, { id: 'y3', meetingId: 'm3', title: 'ITEM-Y-TITEL', itemId: 'iy' });
   addTopic(db, { id: 'z2', meetingId: 'm2', title: 'ITEM-Z-TITEL' });
 
-  const r = await agent.post(`/api/ai/insights/cross-meeting/${meetingId}`);
-  assert.equal(r.status, 200, JSON.stringify(r.body));
+  await call('crossMeetingInsight', { meetingId });
   const prompt = mockProvider.getLastCall().user;
   // X: einmal als "diese" Liste, nie als "andere"
   assert.equal(count(prompt, 'ITEM-X-TITEL'), 1);
@@ -92,7 +93,7 @@ test('Cross-Meeting: Item in drei Meetings geht nur einmal an den Provider, nich
 });
 
 test('Cross-Meeting: Item gilt als offen, solange irgendeine aktive Ablage offen ist', async (t) => {
-  const { db, admin, agent, meetingId, mockProvider } = await boot(t);
+  const { db, admin, call, meetingId, mockProvider } = await boot(t);
   addMeeting(db, admin.id, 'm2', 'Zwei');
   addMeeting(db, admin.id, 'm3', 'Drei');
   addItem(db, admin.id, 'iy', 'topic', 'y2');
@@ -101,7 +102,7 @@ test('Cross-Meeting: Item gilt als offen, solange irgendeine aktive Ablage offen
   addItem(db, admin.id, 'iz', 'topic', 'z2');
   addTopic(db, { id: 'z2', meetingId: 'm2', title: 'ALLES-ERLEDIGT', itemId: 'iz', done: 1 });
   addTopic(db, { id: 'z3', meetingId: 'm3', title: 'ALLES-ERLEDIGT', itemId: 'iz', done: 1 });
-  await agent.post(`/api/ai/insights/cross-meeting/${meetingId}`);
+  await call('crossMeetingInsight', { meetingId });
   const prompt = mockProvider.getLastCall().user;
   assert.equal(count(prompt, 'OFFEN-VIA-ANDERE'), 1);
   assert.equal(count(prompt, 'ALLES-ERLEDIGT'), 0);
@@ -115,7 +116,7 @@ test('Drift: verknuepftes Item wird genau einmal gemeldet (kanonische Ablage)', 
   addMeeting(db, admin.id, 'm3', 'Drei');
   addTopic(db, { id: 'd2', meetingId: 'm3', title: 'Alt', itemId: 'i1' });
   const ai = require('../ai');
-  const drifted = ai.driftDetection(db, admin.id, 21).filter(d => d.title === 'Alt');
+  const drifted = ai.driftDetection(db, admin.id, 21, { itemLevel: true }).filter(d => d.title === 'Alt');
   assert.equal(drifted.length, 1);
   assert.equal(drifted[0].topic_id, 'd1');
 });
@@ -128,11 +129,11 @@ test('Drift: Item mit erledigter Anker-Ablage aber offener anderer Ablage bleibt
   addTopic(db, { id: 'd1', meetingId: 'm2', title: 'Alt2', itemId: 'i1', done: 1 });
   addTopic(db, { id: 'd2', meetingId: 'm3', title: 'Alt2', itemId: 'i1', done: 0 });
   const ai = require('../ai');
-  assert.equal(ai.driftDetection(db, admin.id, 21).filter(d => d.title === 'Alt2').length, 1);
+  assert.equal(ai.driftDetection(db, admin.id, 21, { itemLevel: true }).filter(d => d.title === 'Alt2').length, 1);
 });
 
 test('Wochen-Digest-Statistik: neu angelegtes verknuepftes Item zaehlt einmal', async (t) => {
-  const { db, admin, agent, mockProvider } = await boot(t);
+  const { db, admin, agent, call, mockProvider } = await boot(t);
   await agent.put('/api/ai/settings').send({
     provider: 'mock', model: 'mock-1', api_key: 'mock-XXXX',
     features_enabled: { digest: true }, confirm_threshold_cents: 10_000,
@@ -143,8 +144,7 @@ test('Wochen-Digest-Statistik: neu angelegtes verknuepftes Item zaehlt einmal', 
   addItem(db, admin.id, 'i1', 'topic', 'w1');
   addTopic(db, { id: 'w1', meetingId: 'm2', title: 'DIGEST-ITEM', itemId: 'i1', created: fresh });
   addTopic(db, { id: 'w2', meetingId: 'm3', title: 'DIGEST-ITEM', itemId: 'i1', created: fresh });
-  const r = await agent.post('/api/ai/digest/weekly');
-  assert.equal(r.status, 200, JSON.stringify(r.body));
+  await call('weeklyDigest', { force: true });
   assert.equal(count(mockProvider.getLastCall().user || '', 'DIGEST-ITEM'), 1);
 });
 
@@ -158,7 +158,7 @@ test('applyCapture: theme_link auf eine Nicht-Anker-Ablage landet am Anker', asy
   const ai = require('../ai');
   const created = ai.applyCapture(db, admin.id, meetingId, {
     theme_links: [{ theme_id: 'th1', ref_type: 'topic', ref_id: 'a2' }],
-  });
+  }, { itemLevel: true });
   assert.equal(created.theme_links.length, 1);
   const rows = db.prepare('SELECT ref_type, ref_id FROM theme_links').all();
   assert.deepEqual(rows.map(r => `${r.ref_type}:${r.ref_id}`), ['topic:a1']);
@@ -179,4 +179,19 @@ test('applyCapture: eigenstaendiges Thema und fremdes Ziel (IDOR) unveraendert',
   });
   assert.equal(created.theme_links.length, 1);
   assert.equal(db.prepare('SELECT ref_id FROM theme_links').get().ref_id, topicId);
+});
+
+test('itemLevel=false (Default): Altverhalten - group_id-Briefing, keine Anker-Umleitung, keine Dedupe', async (t) => {
+  const { db, admin, call, meetingId, mockProvider } = await boot(t);
+  addMeeting(db, admin.id, 'm2', 'Zwei');
+  addItem(db, admin.id, 'i1', 'topic', 'a1');
+  addTopic(db, { id: 'a1', meetingId: 'm2', title: 'Item', itemId: 'i1' });
+  addTopic(db, { id: 'a2', meetingId, title: 'Item', itemId: 'i1' });
+  await call('briefMeeting', { meetingId, itemLevel: false });
+  assert.doesNotMatch(mockProvider.getLastCall().user, /Zwei: Item/); // item_id wird ohne itemLevel nicht gelesen
+  db.prepare("INSERT INTO themes(id,user_id,title,created_at) VALUES ('th1',?,?,?)").run(admin.id, 'T', OLD);
+  const ai = require('../ai');
+  ai.applyCapture(db, admin.id, meetingId, { theme_links: [{ theme_id: 'th1', ref_type: 'topic', ref_id: 'a2' }] });
+  assert.equal(db.prepare('SELECT ref_id FROM theme_links').get().ref_id, 'a2');
+  assert.equal(ai.driftDetection(db, admin.id, 21).filter(d => d.title === 'Item').length, 2);
 });

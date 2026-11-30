@@ -9,7 +9,7 @@ const {
   applyTodoDoneChange, applyTopicDoneChange, syncItemCompletion, transferCompletion,
 } = require('../lib/momentum');
 
-function mk({ links = true } = {}) {
+function mk() {
   const db = new Database(':memory:');
   db.pragma('foreign_keys = ON');
   db.exec(`
@@ -22,7 +22,7 @@ function mk({ links = true } = {}) {
   `);
   runMomentumMigrations(db);
   archiveLib.runArchiveMigrations(db);
-  if (links) runLinksSchemaMigrations(db);
+  runLinksSchemaMigrations(db);
   db.prepare("INSERT INTO users VALUES ('u1','u1','x')").run();
   for (const m of ['m1', 'm2']) db.prepare("INSERT INTO meetings VALUES (?,?,?,'x')").run(m, 'u1', m);
   db.prepare("INSERT INTO contacts VALUES ('c1','u1','Anna','x')").run();
@@ -94,7 +94,7 @@ function linkedFixture(db) {
 test('Kontakt-Meilenstein: Item-Ebene - offene andere Ablage verhindert Meilenstein', () => {
   const db = mk();
   linkedFixture(db);
-  const r = applyTopicDoneChange(db, { topicId: 'a', userId: 'u1', done: true, topicTitle: 'a', now: new Date() });
+  const r = applyTopicDoneChange(db, { topicId: 'a', userId: 'u1', done: true, topicTitle: 'a', now: new Date(), itemLevel: true });
   assert.deepEqual(r.milestones.map((m) => m.type), ['topic']);
 });
 
@@ -102,7 +102,7 @@ test('Kontakt-Meilenstein: alle Ablagen erledigt -> Kontakt-Meilenstein', () => 
   const db = mk();
   linkedFixture(db);
   db.prepare("UPDATE topics SET done=1 WHERE id='b'").run();
-  const r = applyTopicDoneChange(db, { topicId: 'a', userId: 'u1', done: true, topicTitle: 'a', now: new Date() });
+  const r = applyTopicDoneChange(db, { topicId: 'a', userId: 'u1', done: true, topicTitle: 'a', now: new Date(), itemLevel: true });
   assert.deepEqual(r.milestones.map((m) => m.type), ['topic', 'contact']);
 });
 
@@ -110,14 +110,28 @@ test('Kontakt-Meilenstein: archivierte offene Ablage zaehlt nicht (aktive entsch
   const db = mk();
   linkedFixture(db);
   archiveLib.archive(db, 'u1', 'meeting', 'm2', new Date().toISOString());
-  const r = applyTopicDoneChange(db, { topicId: 'a', userId: 'u1', done: true, topicTitle: 'a', now: new Date() });
+  const r = applyTopicDoneChange(db, { topicId: 'a', userId: 'u1', done: true, topicTitle: 'a', now: new Date(), itemLevel: true });
   assert.ok(r.milestones.some((m) => m.type === 'contact'));
 });
 
-test('Ohne Links-Schema: Verhalten wie bisher (done = 0)', () => {
-  const db = mk({ links: false });
+test('itemLevel=false (Default): Verhalten wie bisher (done = 0), auch bei vorhandenem Schema', () => {
+  const db = mk();
   db.prepare("INSERT INTO todos(id,user_id,title,done,created_at) VALUES ('t1','u1','t',1,'x')").run();
   db.prepare("INSERT INTO contact_assignments VALUES ('ca1','u1','c1','todo','t1','x')").run();
   const r = applyTodoDoneChange(db, { todoId: 't1', userId: 'u1', done: true, now: new Date() });
   assert.equal(r.milestones.length, 1);
+});
+
+test('itemLevel=false: offene andere Ablage verhindert den Kontakt-Meilenstein NICHT (Altverhalten)', () => {
+  const db = mk();
+  linkedFixture(db);
+  const r = applyTopicDoneChange(db, { topicId: 'a', userId: 'u1', done: true, topicTitle: 'a', now: new Date() });
+  assert.deepEqual(r.milestones.map((m) => m.type), ['topic', 'contact']);
+});
+
+test('syncItemCompletion: done=true ohne now wirft TypeError', () => {
+  const db = mk();
+  topic(db, 'a', 'm1', 1, null);
+  assert.throws(() => syncItemCompletion(db, { anchorRef: { refType: 'topic', refId: 'a' }, done: true }), TypeError);
+  assert.equal(syncItemCompletion(db, { anchorRef: { refType: 'topic', refId: 'a' }, done: false }), true);
 });

@@ -69,8 +69,8 @@ function stubLinks(db, calls) {
   };
   return {
     classifyForRemoval: (_db, refs) => classify(refs),
-    detachPlacements: (_db, refs, opts) => { calls.push({ fn: 'detach', refs, opts }); return { orphanRefs: classify(refs).orphanRefs }; },
-    reanchorAwayFromMeeting: (_db, meetingId, opts) => { calls.push({ fn: 'reanchor', meetingId, opts }); return { reanchored: 0 }; },
+    detachPlacements: (_db, refs) => { calls.push({ fn: 'detach', refs }); return { orphanRefs: classify(refs).orphanRefs }; },
+    reanchorAwayFromMeeting: (_db, meetingId) => { calls.push({ fn: 'reanchor', meetingId }); return { reanchored: 0 }; },
   };
 }
 
@@ -106,6 +106,8 @@ test('purgeMeeting: ignoriert orphanRefs, die nicht zu diesem Meeting gehoeren (
   seedLinked(db);
   archiveLib.archive(db, 'u1', 'meeting', 'm1', NOW);
   const evil = {
+    classifyForRemoval: () => ({ orphanRefs: [], linkedRefs: [] }),
+    reanchorAwayFromMeeting: () => ({ reanchored: 0 }),
     detachPlacements: () => ({ orphanRefs: [{ refType: 'topic', refId: 'a2' }, { refType: 'todo', refId: 's1' }] }),
   };
   const res = archiveLib.purgeMeeting(db, { deleteForRefs }, 'u1', 'm1', evil);
@@ -117,7 +119,7 @@ test('purgeMeeting: Fehler im Hook rollt alles zurueck', () => {
   const db = mkDb();
   seedLinked(db);
   archiveLib.archive(db, 'u1', 'meeting', 'm1', NOW);
-  const bad = { detachPlacements: () => { throw new Error('boom'); } };
+  const bad = { ...stubLinks(db, []), detachPlacements: () => { throw new Error('boom'); } };
   assert.throws(() => archiveLib.purgeMeeting(db, { deleteForRefs }, 'u1', 'm1', bad));
   assert.equal(db.prepare('SELECT COUNT(*) c FROM meetings').get().c, 2);
   assert.equal(db.prepare('SELECT COUNT(*) c FROM attachments').get().c, 2);
@@ -176,7 +178,7 @@ test('Router: Archivieren ruft reanchorAwayFromMeeting in der Transaktion (nur b
 test('Router: Fehler im reanchor-Hook rollt das Archivieren zurueck (500)', async () => {
   const db = mkDb();
   seedLinked(db);
-  const links = { reanchorAwayFromMeeting: () => { throw new Error('boom'); } };
+  const links = { ...stubLinks(db, []), reanchorAwayFromMeeting: () => { throw new Error('boom'); } };
   const origErr = console.error; console.error = () => {};
   const r = await request(mkApp(db, { links })).post('/api/archive/meeting/m1').send({});
   console.error = origErr;
@@ -197,15 +199,16 @@ test('Router: GET /meetings/:id nutzt enrichTopics (linkInfo/contacts/aiSummary/
   const db = mkDb();
   seedLinked(db);
   archiveLib.archive(db, 'u1', 'meeting', 'm1', NOW);
-  let seenUser = null; let seenRows = 0;
+  let seenUser = null; let seenRows = 0; let summaryCalls = 0;
   const enrichTopics = (userId, rows) => {
     seenUser = userId; seenRows = rows.length;
     return new Map([['a1', { linkInfo: { linked: true }, contacts: [{ id: 'c' }], aiSummary: 'S', progress: { x: 1 } }]]);
   };
-  const r = await request(mkApp(db, { enrichTopics })).get('/api/archive/meetings/m1');
+  const r = await request(mkApp(db, { enrichTopics, progress: { deleteForRefs, summaryFor: () => { summaryCalls += 1; return new Map(); } } })).get('/api/archive/meetings/m1');
   assert.equal(r.status, 200);
   assert.equal(seenUser, 'u1');
   assert.equal(seenRows, 2);
+  assert.equal(summaryCalls, 0, 'progress.summaryFor wird bei enrichTopics uebersprungen');
   const a1 = r.body.topics.find((t) => t.id === 'a1');
   assert.deepEqual(a1.linkInfo, { linked: true });
   assert.equal(a1.aiSummary, 'S');
@@ -225,4 +228,10 @@ test('Router: ohne enrichTopics unveraendert; ungueltige DI-Typen werden abgeleh
   assert.equal(r.body.topics[0].linkInfo, undefined);
   assert.throws(() => mkApp(db, { enrichTopics: 'x' }), /enrichTopics/);
   assert.throws(() => mkApp(db, { links: 'x' }), /links/);
+  // alles-oder-nichts
+  assert.throws(() => mkApp(db, { links: { reanchorAwayFromMeeting() {}, classifyForRemoval() {} } }), /detachPlacements/);
+  assert.throws(() => mkApp(db, { links: { detachPlacements() {}, classifyForRemoval() {} } }), /reanchorAwayFromMeeting/);
+  assert.throws(() => archiveLib.purgeMeeting(db, { deleteForRefs }, 'u1', 'm1', { detachPlacements() {} }), TypeError);
+  assert.throws(() => archiveLib.meetingImpact(db, 'u1', 'm1', { classifyForRemoval() {} }), TypeError);
+  assert.equal(archiveLib.assertLinksHooks(null), false);
 });

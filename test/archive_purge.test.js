@@ -186,6 +186,8 @@ test('purgeMeeting: verknuepftes Item bleibt an den anderen Ablagen vollstaendig
 
   // links-Hook (B1-Ops-Stub): Ablage wird entfernt, Item bleibt mit einer Ablage -> aufloesen; keine Orphans.
   const links = {
+    classifyForRemoval: () => ({ orphanRefs: [], linkedRefs: [] }),
+    reanchorAwayFromMeeting: () => ({ reanchored: 0 }),
     detachPlacements: (d, refs) => {
       for (const r of refs) {
         const row = d.prepare('SELECT item_id FROM topics WHERE id=?').get(r.refId);

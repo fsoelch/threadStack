@@ -11,7 +11,6 @@ const archive = require('../lib/archive');
 // ("insgesamt erledigt"). Knoten entstehen ohnehin nur fuer den Anker
 // (theme_links haengen am Anker-Ref).
 const { itemOpenSql } = require('../lib/links/sql');
-const { hasLinksSchema } = require('../lib/archive/links-compat');
 
 // Harte Obergrenze für die Anzahl der im Graphen zurückgegebenen Knoten.
 // Darüber wird deterministisch abgeschnitten (Priorität: themes, dann
@@ -32,8 +31,8 @@ function nodeKey(type, id) {
 // Wissensseiten, verlinkte Todos/Topics/Contacts, Knowledge<->Theme- und
 // Knowledge<->Knowledge-Verweise). Eigentümerschaft wird für jede Zeile per
 // Join erzwungen (kein Vertrauen in theme_links/knowledge_*_links allein).
-function fetchGraphRows(db, userId) {
-  const linked = hasLinksSchema(db);
+function fetchGraphRows(db, userId, { itemLevel = false } = {}) {
+  const linked = itemLevel === true;
   const todoDone  = linked ? `(CASE WHEN ${itemOpenSql('td', 'todo')} THEN 0 ELSE 1 END)` : 'td.done';
   const topicDone = linked ? `(CASE WHEN ${itemOpenSql('tp', 'topic')} THEN 0 ELSE 1 END)` : 'tp.done';
   // 1) Alle Themes (Topics) des Nutzers.
@@ -312,9 +311,9 @@ function loadAndSyncPositions(db, userId, livingKeys) {
 // Orchestriert den gesamten Ladevorgang für GET /api/graph in einer
 // Transaktion: Rohdaten laden -> Knoten/Kanten bauen -> Truncation ->
 // Positionen laden+Sweep -> finale Antwortform.
-function loadGraph(db, userId, { htmlToText }) {
+function loadGraph(db, userId, { htmlToText, itemLevel = false }) {
   return db.transaction(() => {
-    const rows = fetchGraphRows(db, userId);
+    const rows = fetchGraphRows(db, userId, { itemLevel });
     const { nodesByKey, edges, livingKeys } = buildNodesAndEdges(rows, { htmlToText });
     const { kept, keptEdges, truncated } = truncateGraph(nodesByKey, edges);
     const positionByKey = loadAndSyncPositions(db, userId, livingKeys);
