@@ -29,6 +29,7 @@ private let todoBase = """
 "id":"d1","title":"D","description":"","done":false,"result":"","resultDate":"","snoozedUntil":null,"dueDate":null,"isPrivate":false,"sortOrder":1,"createdAt":"2026-01-01T00:00:00.000Z"
 """
 
+@MainActor
 struct LinkInfoDecodingTests {
     @Test func decodesFullLinkInfo() throws {
         let i = try dec(LinkInfo.self, linkInfoJSON)
@@ -36,8 +37,8 @@ struct LinkInfoDecodingTests {
         #expect(i.linked)
         #expect(!i.allDone)
         #expect(i.placements.count == 2)
-        #expect(i.current?.refId == "t1")
-        #expect(i.others.first?.location == .todos)
+        #expect(LinkLogic.normalize(i).current?.refId == "t1")
+        #expect(LinkLogic.normalize(i).others.first?.location == .todos)
         #expect(i.placements[0].meetingColor == "#112233")
     }
 
@@ -50,13 +51,26 @@ struct LinkInfoDecodingTests {
         #expect(i.allDone)
     }
 
-    @Test func missingDerivedFieldsAreComputed() throws {
+    @Test func missingFlagsDefaultToFalseLikeW1() throws {
         let i = try dec(LinkInfo.self, """
         {"placements":[{"refType":"topic","refId":"a","location":"meeting","meetingId":"m","done":true,"isCurrent":true},
                        {"refType":"todo","refId":"b","location":"todos","done":true}]}
         """)
-        #expect(i.linked)
-        #expect(i.allDone)
+        #expect(!i.linked)
+        #expect(!i.allDone)
+        #expect(i.placements.count == 2)
+    }
+
+    @Test func lenientPlacementFields() throws {
+        let i = try dec(LinkInfo.self, """
+        {"id":7,"linked":"yes","placements":[{"refId":"a","location":"todos","meetingTitle":5,"meetingColor":[],"done":"x","isCurrent":true}]}
+        """)
+        #expect(i.id == nil)
+        #expect(!i.linked)
+        let p = i.placements[0]
+        #expect(p.refType == .todo)
+        #expect(p.meetingTitle == nil && p.meetingColor == nil)
+        #expect(!p.done && !p.archived && p.isCurrent)
     }
 
     @Test func missingPlacementsYieldsEmpty() throws {
@@ -69,7 +83,7 @@ struct LinkInfoDecodingTests {
     @Test func malformedPlacementIsSkippedNotFatal() throws {
         let i = try dec(LinkInfo.self, """
         {"id":"x","linked":true,"allDone":false,"placements":[
-          {"refType":"alien","refId":"z","location":"meeting"},
+          {"refType":"topic","refId":"z","location":"alien"},
           {"refType":"todo","refId":"b","location":"todos","isCurrent":true},
           {"refType":"topic","refId":"c","location":"meeting","meetingId":"m"}]}
         """)
@@ -90,6 +104,7 @@ struct LinkInfoDecodingTests {
     }
 }
 
+@MainActor
 struct TopicTodoLinkDecodingTests {
     @Test func oldServerTopicWithoutNewFields() throws {
         let t = try dec(Topic.self, "{\(topicBase),\"groupId\":\"g1\",\"isTodo\":true}")
@@ -119,6 +134,20 @@ struct TopicTodoLinkDecodingTests {
         #expect(back == t)
     }
 
+    @Test func topicRoundTripWithAllFields() throws {
+        let progress = ProgressSummary(entryCount: 2, lastEntryAt: "2026-01-02", stale: false, staleDays: nil,
+                                       dormant: false, dormantSince: nil, orderKey: "k", undocumented: false,
+                                       nextStep: "n", badgeLabel: "b", badgeEmphasis: "normal")
+        let t = Topic(id: "t1", meetingId: "m1", title: "T", description: "d", done: true, result: "r",
+                      resultDate: "2026-01-01", groupId: "g", isTodo: false, snoozedUntil: "2026-02-01", sortOrder: 3,
+                      createdAt: "c", progress: progress, aiSummary: AISummaryPair(progress: nil, description: nil),
+                      dueDate: "2026-12-01", isPrivate: true,
+                      linkInfo: try dec(LinkInfo.self, linkInfoJSON))
+        let back = try JSONDecoder().decode(Topic.self, from: JSONEncoder().encode(t))
+        #expect(back == t)
+        #expect(back.progress != nil && back.aiSummary != nil && back.snoozedUntil == "2026-02-01" && back.sortOrder == 3)
+    }
+
     @Test func memberwiseInitStillWorksWithoutNewArguments() {
         let t = OfflineTestSupport.serverTopic("t9", meeting: "m1")
         #expect(t.linkInfo == nil)
@@ -137,6 +166,7 @@ struct TopicTodoLinkDecodingTests {
     }
 }
 
+@MainActor
 struct LinkResultDecodingTests {
     @Test func placementResultTopicData() throws {
         let r = try dec(LinkPlacementResult.self, """
@@ -187,6 +217,7 @@ struct LinkResultDecodingTests {
     }
 }
 
+@MainActor
 struct LinkEnumAndErrorTests {
     @Test func rawValues() {
         #expect(LinkMode.copy.rawValue == "copy")
@@ -227,6 +258,8 @@ struct LinkEnumAndErrorTests {
 
     @Test func reloadAndPrivateFlags() {
         #expect(LinkAPIError(code: .notFound, action: .delete).shouldReload)
+        #expect(LinkAPIError(code: .alreadyPlaced, action: .link).shouldReload)
+        #expect(LinkAPIError(code: .targetNotFound, action: .link).shouldReload)
         #expect(LinkAPIError(code: .notLinked, action: .unlink).shouldReload)
         #expect(!LinkAPIError(code: .archivedReadonly, action: .delete).shouldReload)
         #expect(LinkAPIError(code: .privateConfirmRequired, action: .link).requiresPrivateConfirmation)

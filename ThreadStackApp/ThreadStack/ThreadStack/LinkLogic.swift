@@ -7,6 +7,10 @@
 //  die UI", K4/K6/K7) und gleiche Texte (UX "Fehlermeldungen"/Dialoge, K1/K2/K5).
 //  Keine UI, kein Networking, keine Seiteneffekte.
 //
+//  Die gesamte Interpretation von `LinkInfo` laeuft ueber EINE Normalisierung
+//  (`LinkLogic.normalize`, Pendant zu W1 normalize()). Offline-Hinweistexte kommen
+//  NICHT von hier, sondern aus OfflineGating/OfflineError (Wiederverwendung).
+//
 
 import Foundation
 
@@ -45,6 +49,7 @@ struct LinkNavTarget: Equatable {
     let archived: Bool
     /// archiviert UND Meeting bekannt -> Klick oeffnet die Archivansicht (K7).
     let openArchive: Bool
+    /// Meine-ToDos-Eintrag gdw. refId vorhanden, Meeting-Eintrag gdw. meetingId vorhanden.
     let clickable: Bool
 }
 
@@ -69,153 +74,154 @@ struct LinkDeleteFacts: Equatable {
     let archivedCount: Int
 }
 
+/// Ergebnis von `LinkLogic.normalize` (Pendant zu W1 normalize()).
+struct LinkNormalized: Equatable {
+    /// linked == true UND >= 2 gueltige Ablagen UND eine aktuelle Ablage.
+    let linked: Bool
+    /// `linkInfo.id`, nur wenn `linked` und nicht leer.
+    let id: String?
+    let allDone: Bool
+    /// Gueltige Ablagen (mit refId), in Server-Reihenfolge.
+    let placements: [LinkPlacement]
+    /// Gewaehlte aktuelle Ablage = ERSTE mit isCurrent (auch bei nicht verknuepftem Item gesetzt).
+    let current: LinkPlacement?
+    /// Alle gueltigen Ablagen ausser der gewaehlten `current` (leer, wenn nicht `linked`).
+    let others: [LinkPlacement]
+}
+
 // MARK: - Logik
 
 enum LinkLogic {
 
     static let todosLabel = "Meine ToDos"
-    /// Ab dieser Zahl an Chips wird "+N weitere" gezeigt (UX S2).
+    /// Ab mehr als dieser Zahl an Chips zeigt die UI "+N weitere" (UX S2: erste 3 + Rest).
     static let alsoInVisibleLimit = 3
 
-    // MARK: Status
+    // MARK: Normalisierung
 
-    /// "Item insgesamt erledigt": aktive (nicht archivierte) Ablagen alle erledigt; gibt es keine
-    /// aktive, zaehlen alle Ablagen. Leere Liste -> false.
-    static func allDone(placements: [LinkPlacement]) -> Bool {
-        guard !placements.isEmpty else { return false }
-        let active = placements.filter { !$0.archived }
-        let relevant = active.isEmpty ? placements : active
-        return relevant.allSatisfy { $0.done }
+    /// Einzige Interpretation von `LinkInfo`; wirft nie. Ungueltiges/fehlendes linkInfo ->
+    /// wie eigenstaendiges Item (linked == false, others leer).
+    static func normalize(_ linkInfo: LinkInfo?) -> LinkNormalized {
+        guard let info = linkInfo else {
+            return LinkNormalized(linked: false, id: nil, allDone: false, placements: [], current: nil, others: [])
+        }
+        let valid = info.placements.filter { !$0.refId.isEmpty }
+        let currentIndex = valid.firstIndex(where: { $0.isCurrent })
+        let linked = info.linked && valid.count >= 2 && currentIndex != nil
+        var others: [LinkPlacement] = []
+        if linked, let ci = currentIndex {
+            others = valid.enumerated().filter { $0.offset != ci }.map { $0.element }
+        }
+        let id: String? = (linked && info.id?.isEmpty == false) ? info.id : nil
+        return LinkNormalized(linked: linked, id: id, allDone: info.allDone, placements: valid,
+                              current: currentIndex.map { valid[$0] }, others: others)
     }
 
     // MARK: Zielauswahl
 
     /// Alle Zielzeilen in Anzeige-Reihenfolge: "Meine ToDos" zuerst, dann nicht archivierte
     /// Meetings in uebergebener Reihenfolge. Belegte/aktuelle Orte sind gekennzeichnet
-    /// (nicht ausgeblendet). Ohne `linkInfo` wird optional `currentMeetingId`/`currentIsTodos`
-    /// als aktuelle Stelle behandelt.
-    static func targetOptions(linkInfo: LinkInfo?, meetings: [Meeting],
-                              currentMeetingId: String? = nil, currentIsTodos: Bool = false) -> [LinkTargetOption] {
-        let placements = linkInfo?.placements ?? []
-        let currentPl = linkInfo?.current
+    /// (nicht ausgeblendet).
+    static func targetOptions(linkInfo: LinkInfo?, meetings: [Meeting]) -> [LinkTargetOption] {
+        let n = normalize(linkInfo)
         var meetingState: [String: LinkTargetAvailability] = [:]
         var todosState: LinkTargetAvailability = .available
-        for p in placements {
+        for p in n.placements {
+            let state: LinkTargetAvailability = (p == n.current) ? .current : .alreadyPlaced
             if p.location == .todos {
-                todosState = p.isCurrent ? .current : .alreadyPlaced
+                if todosState != .current { todosState = state }
             } else if let mid = p.meetingId {
-                let st: LinkTargetAvailability = p.isCurrent ? .current : .alreadyPlaced
                 // aktuelle Stelle hat Vorrang vor "bereits vorhanden"
-                if meetingState[mid] != .current { meetingState[mid] = st }
+                if meetingState[mid] != .current { meetingState[mid] = state }
             }
-        }
-        if currentPl == nil {
-            if let cm = currentMeetingId { meetingState[cm] = .current }
-            if currentIsTodos { todosState = .current }
         }
         var rows: [LinkTargetOption] = [
             LinkTargetOption(target: .todos, title: todosLabel, color: nil, availability: todosState)
         ]
         for m in meetings where !m.isArchived {
-            rows.append(LinkTargetOption(target: .meeting(m.id), title: m.title, color: m.color,
-                                         availability: meetingState[m.id] ?? .available))
+            rows.append(LinkTargetOption(target: .meeting(m.id), title: m.title.isEmpty ? "Meeting" : m.title,
+                                         color: m.color, availability: meetingState[m.id] ?? .available))
         }
         return rows
     }
 
-    /// Nur die waehlbaren Ziele. Leer => "Bereits an allen Stellen vorhanden."
-    static func availableTargets(linkInfo: LinkInfo?, meetings: [Meeting],
-                                 currentMeetingId: String? = nil, currentIsTodos: Bool = false) -> [LinkTargetOption] {
-        let sel = targetOptions(linkInfo: linkInfo, meetings: meetings,
-                                currentMeetingId: currentMeetingId, currentIsTodos: currentIsTodos).filter { $0.isSelectable }
-        // Reihenfolge wie W1: Meetings, dann "Meine ToDos".
+    /// Nur die waehlbaren Ziele, Reihenfolge wie W1: Meetings, dann "Meine ToDos".
+    /// Leer => `allPlacesTakenText`.
+    static func availableTargets(linkInfo: LinkInfo?, meetings: [Meeting]) -> [LinkTargetOption] {
+        let sel = targetOptions(linkInfo: linkInfo, meetings: meetings).filter { $0.isSelectable }
         return sel.filter { $0.target != .todos } + sel.filter { $0.target == .todos }
-    }
-
-    // MARK: Normalisierung (wie W1): "verknuepft" = linked UND >= 2 Ablagen UND aktuelle Ablage vorhanden
-
-    /// Liefert (aktuelle Ablage, andere Ablagen) nur fuer ein gueltig verknuepftes Item,
-    /// sonst nil (= wie eigenstaendig behandeln). Wirft nie.
-    static func linkedParts(_ linkInfo: LinkInfo?) -> (current: LinkPlacement, others: [LinkPlacement])? {
-        guard let info = linkInfo, info.linked else { return nil }
-        let valid = validPlacements(info)
-        guard valid.count >= 2, let cur = valid.first(where: { $0.isCurrent }) else { return nil }
-        return (cur, valid.filter { $0.isCurrent == false })
-    }
-
-    /// Ablagen ohne refId werden verworfen (ungueltige `location` scheitert schon beim Decoding).
-    static func validPlacements(_ info: LinkInfo) -> [LinkPlacement] {
-        info.placements.filter { !$0.refId.isEmpty }
     }
 
     // MARK: Scope-Abfragen (K4)
 
     /// Erledigen: Abfrage gdw. mindestens eine ANDERE nicht archivierte Ablage offen ist.
     static func needsDoneScopePrompt(_ linkInfo: LinkInfo?) -> Bool {
-        guard let parts = linkedParts(linkInfo) else { return false }
-        return parts.others.contains { !$0.archived && !$0.done }
+        let n = normalize(linkInfo)
+        guard n.linked else { return false }
+        return n.others.contains { !$0.archived && !$0.done }
     }
 
     /// Oeffnen: Abfrage gdw. aktuelle Ablage erledigt UND mindestens eine ANDERE nicht
     /// archivierte Ablage erledigt ist.
     static func needsReopenScopePrompt(_ linkInfo: LinkInfo?) -> Bool {
-        guard let parts = linkedParts(linkInfo), parts.current.done else { return false }
-        return parts.others.contains { !$0.archived && $0.done }
+        let n = normalize(linkInfo)
+        guard n.linked, n.current?.done == true else { return false }
+        return n.others.contains { !$0.archived && $0.done }
     }
 
     /// Loeschen: "Nur hier / Ueberall" gdw. verknuepft (auch bei nur archivierten Geschwistern).
     static func needsDeleteScopePrompt(_ linkInfo: LinkInfo?) -> Bool {
-        linkedParts(linkInfo) != nil
+        normalize(linkInfo).linked
     }
 
     /// Verknuepfung loesen: gdw. verknuepft und aktuelle Ablage nicht archiviert.
     static func canUnlink(_ linkInfo: LinkInfo?) -> Bool {
-        guard let parts = linkedParts(linkInfo) else { return false }
-        return !parts.current.archived
+        let n = normalize(linkInfo)
+        guard n.linked, let cur = n.current else { return false }
+        return !cur.archived
     }
 
     // MARK: Darstellung
 
+    private static func statusText(of p: LinkPlacement) -> String {
+        var parts: [String] = []
+        if p.done { parts.append("erledigt") }
+        if p.archived { parts.append("Archiv") }
+        return parts.joined(separator: " · ")
+    }
+
     /// "Auch in"-Chips: alle ANDEREN Ablagen; leer, wenn nicht verknuepft (Kopie/eigenstaendig).
     static func alsoInEntries(_ linkInfo: LinkInfo?) -> [LinkAlsoInEntry] {
-        guard let parts = linkedParts(linkInfo) else { return [] }
-        return parts.others.map { p in
-            var parts: [String] = []
-            if p.done { parts.append("erledigt") }
-            if p.archived { parts.append("Archiv") }
-            return LinkAlsoInEntry(
-                label: placementLabel(p),
-                statusText: parts.joined(separator: " · "),
-                archived: p.archived,
-                done: p.done,
-                color: p.location == .meeting ? p.meetingColor : nil,
-                nav: {
-                    let mid = (p.meetingId?.isEmpty == false) ? p.meetingId : nil
-                    let openArchive = p.archived && mid != nil
-                    let clickable = p.location == .todos ? !p.refId.isEmpty : (p.archived ? openArchive : mid != nil)
-                    return LinkNavTarget(refType: p.refType, refId: p.refId, location: p.location,
-                                         meetingId: mid, archived: p.archived,
-                                         openArchive: openArchive, clickable: clickable)
-                }())
+        let n = normalize(linkInfo)
+        guard n.linked else { return [] }
+        return n.others.map { p in
+            let isTodos = p.location == .todos
+            let openArchive = p.archived && p.meetingId != nil
+            let nav = LinkNavTarget(refType: p.refType, refId: p.refId, location: p.location,
+                                    meetingId: p.meetingId, archived: p.archived, openArchive: openArchive,
+                                    clickable: isTodos ? !p.refId.isEmpty : p.meetingId != nil)
+            return LinkAlsoInEntry(label: placementLabel(p), statusText: statusText(of: p), archived: p.archived,
+                                   done: p.done, color: isTodos ? nil : p.meetingColor, nav: nav)
         }
     }
 
-    /// Anzahl der Ablageorte und davon archivierte (Loeschen-Dialog).
+    /// Anzahl der gueltigen Ablageorte und davon archivierte (Loeschen-Dialog); eigenstaendig: 1/0.
     static func deleteDialogFacts(_ linkInfo: LinkInfo?) -> LinkDeleteFacts {
-        guard let info = linkInfo, linkedParts(linkInfo) != nil else { return LinkDeleteFacts(count: 1, archivedCount: 0) }
-        let valid = validPlacements(info)
-        return LinkDeleteFacts(count: valid.count, archivedCount: valid.filter { $0.archived }.count)
+        let n = normalize(linkInfo)
+        guard n.linked else { return LinkDeleteFacts(count: 1, archivedCount: 0) }
+        return LinkDeleteFacts(count: n.placements.count, archivedCount: n.placements.filter { $0.archived }.count)
     }
 
-    /// K6: Badge "Nur hier erledigt" gdw. aktuelle Ablage erledigt und Item nicht insgesamt erledigt.
+    /// K6: Badge "Nur hier erledigt" gdw. verknuepft, aktuelle Ablage erledigt und Item nicht insgesamt erledigt.
     static func onlyHereDone(_ linkInfo: LinkInfo?) -> Bool {
-        guard let info = linkInfo, let parts = linkedParts(linkInfo) else { return false }
-        return parts.current.done && !info.allDone
+        let n = normalize(linkInfo)
+        return n.linked && n.current?.done == true && !n.allDone
     }
 
-    /// Dedupe-Schluessel fuer Benachrichtigungen: `linkInfo.id ?? "refType:refId"`.
+    /// Dedupe-Schluessel fuer Benachrichtigungen: normalisierte `linkInfo.id` (nur bei verknuepftem
+    /// Item) sonst "refType:refId".
     static func notificationKey(linkInfo: LinkInfo?, refType: LinkRefType, refId: String) -> String {
-        if let info = linkInfo, linkedParts(info) != nil, let id = info.id, !id.isEmpty { return id }
+        if let id = normalize(linkInfo).id { return id }
         return "\(refType.rawValue):\(refId)"
     }
 
@@ -225,9 +231,9 @@ enum LinkLogic {
         return "Meeting"
     }
 
-    /// "Meeting A, Meeting B, Meine ToDos" (alle Ablagen, Server-Reihenfolge).
+    /// "Meeting A, Meeting B, Meine ToDos" (alle gueltigen Ablagen, Server-Reihenfolge).
     static func placementNames(_ linkInfo: LinkInfo?) -> String {
-        (linkInfo?.placements ?? []).map(placementLabel).joined(separator: ", ")
+        normalize(linkInfo).placements.map { placementLabel($0) }.joined(separator: ", ")
     }
 
     // MARK: Fehlertexte (K1)
@@ -242,10 +248,7 @@ enum LinkLogic {
         }
     }
 
-    static let offlineGateText = "Offline nicht möglich. Verlinken, Erledigen und Löschen brauchen eine Verbindung."
-    static let notSyncedText = "Noch nicht synchronisiert. Verlinken ist möglich, sobald das Item hochgeladen wurde."
     static let allPlacesTakenText = "Bereits an allen Stellen vorhanden."
-    static let offlineText = "Keine Verbindung. Bitte versuchen Sie es erneut, sobald Sie online sind."
 
     static func errorText(code: LinkErrorCode, action: LinkAction, targetName: String? = nil) -> String {
         switch code {
@@ -268,26 +271,29 @@ enum LinkLogic {
 
     // MARK: Dialogtexte (UX S4-S7, K2, K5)
 
+    static let doneChoiceTitle = "Wo erledigen?"
+    static let reopenChoiceTitle = "Wo wieder öffnen?"
+    static let unlinkConfirmTitle = "Verknüpfung lösen?"
+
     /// "Thema verlinken" / "ToDo verlinken".
     static func linkDialogTitle(_ refType: LinkRefType) -> String {
         refType == .topic ? "Thema verlinken" : "ToDo verlinken"
     }
 
-    static func doneChoiceTitle() -> String { "Wo erledigen?" }
     static func doneChoiceMessage(title: String, linkInfo: LinkInfo?) -> String {
-        let n = linkInfo?.placements.count ?? 1
-        let here = linkInfo?.current.map(placementLabel) ?? ""
-        return "„\(title)“ ist an \(n) Stellen vorhanden (\(placementNames(linkInfo))). Soll es überall oder nur hier („\(here)“) erledigt werden?"
+        let n = normalize(linkInfo)
+        let here = n.current.map { placementLabel($0) } ?? ""
+        return "„\(title)“ ist an \(n.placements.count) Stellen vorhanden (\(placementNames(linkInfo))). Soll es überall oder nur hier („\(here)“) erledigt werden?"
     }
 
-    static func reopenChoiceTitle() -> String { "Wo wieder öffnen?" }
+    /// Zaehlt nur NICHT archivierte erledigte Stellen (UX Story 7).
     static func reopenChoiceMessage(title: String, linkInfo: LinkInfo?) -> String {
-        let done = (linkInfo?.placements ?? []).filter { $0.done }
-        let n = done.count
-        return "„\(title)“ ist an \(n) Stellen erledigt (\(done.map(placementLabel).joined(separator: ", ")))."
+        let done = normalize(linkInfo).placements.filter { $0.done && !$0.archived }
+        return "„\(title)“ ist an \(done.count) Stellen erledigt (\(done.map { placementLabel($0) }.joined(separator: ", ")))."
     }
 
     static func deleteChoiceTitle(title: String) -> String { "„\(title)“ löschen?" }
+
     static func deleteChoiceMessage(refType: LinkRefType, linkInfo: LinkInfo?) -> String {
         let word = refType == .topic ? "Thema" : "ToDo"
         let facts = deleteDialogFacts(linkInfo)
@@ -296,21 +302,22 @@ enum LinkLogic {
 
     /// K2: nur Anzahl der Ablageorte + generischer Satz (keine API-Zaehler).
     static func deleteEverywhereConfirmMessage(title: String, linkInfo: LinkInfo?) -> String {
+        let n = normalize(linkInfo)
         let facts = deleteDialogFacts(linkInfo)
         var text = "„\(title)“ wird an allen \(facts.count) Stellen gelöscht. Zwischenstände, Anhänge, Ansprechpartner-Zuordnungen und KI-Zusammenfassungen werden mitgelöscht."
-        if facts.archivedCount > 0, let arch = (linkInfo?.placements ?? []).first(where: { $0.archived }) {
+        if facts.archivedCount > 0, let arch = n.placements.first(where: { $0.archived }) {
             text += " Auch die Ansicht im archivierten Meeting „\(placementLabel(arch))“ geht verloren."
         }
         text += " Das kann nicht rückgängig gemacht werden."
         return text
     }
 
-    static func unlinkConfirmTitle() -> String { "Verknüpfung lösen?" }
-    /// K5: ergaenzt "Die Kopie startet offen, ohne Ergebnis."
+    /// UX S7 + K5.
     static func unlinkConfirmMessage(title: String, linkInfo: LinkInfo?) -> String {
-        let here = linkInfo?.current.map(placementLabel) ?? ""
-        let others = (linkInfo?.others ?? []).map(placementLabel).joined(separator: ", ")
-        return "„\(title)“ wird in „\(here)“ zu einer eigenen Kopie. Danach wirken Änderungen nicht mehr in den anderen Stellen (\(others)). Zwischenstände und Anhänge bleiben am bisherigen gemeinsamen Item. Die Kopie übernimmt Titel, Beschreibung, Topic-Zuweisungen und Ansprechpartner und startet offen, ohne Ergebnis."
+        let n = normalize(linkInfo)
+        let here = n.current.map { placementLabel($0) } ?? ""
+        let others = n.others.map { placementLabel($0) }.joined(separator: ", ")
+        return "„\(title)“ wird in „\(here)“ zu einer eigenen Kopie. Danach wirken Änderungen nicht mehr in den anderen Stellen (\(others)). Zwischenstände und Anhänge bleiben am bisherigen gemeinsamen Item; die neue Kopie startet ohne sie. Die Kopie übernimmt Titel, Beschreibung, Topic-Zuweisungen und Ansprechpartner. Die Kopie startet offen, ohne Ergebnis."
     }
 
     static let scopeButtonDoneHere = "Nur hier erledigen"

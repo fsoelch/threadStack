@@ -16,36 +16,18 @@ private func pl(_ ref: String, _ loc: LinkLocation = .meeting, meeting: String? 
                   archived: archived, done: done, isCurrent: current)
 }
 
-private func info(_ ps: [LinkPlacement], id: String? = "it1") -> LinkInfo {
-    LinkInfo(id: id, linked: ps.count >= 2, allDone: LinkLogic.allDone(placements: ps), placements: ps)
+/// allDone wird explizit gesetzt (Serverwert); Default: alle aktiven Ablagen erledigt (nur Testkomfort).
+private func info(_ ps: [LinkPlacement], id: String? = "it1", allDone: Bool? = nil) -> LinkInfo {
+    let active = ps.filter { !$0.archived }
+    let derived = !ps.isEmpty && (active.isEmpty ? ps : active).allSatisfy { $0.done }
+    return LinkInfo(id: id, linked: ps.count >= 2, allDone: allDone ?? derived, placements: ps)
 }
 
 private func meeting(_ id: String, _ title: String, archived: Bool = false) -> Meeting {
     OfflineTestSupport.meeting(id, title: title, archived: archived ? true : nil)
 }
 
-struct AllDoneTests {
-    @Test func standalone() {
-        #expect(LinkLogic.allDone(placements: [pl("a", done: true, current: true)]))
-        #expect(!LinkLogic.allDone(placements: [pl("a", current: true)]))
-    }
-    @Test func activeAllDoneIgnoresOpenArchived() {
-        let ps = [pl("a", meeting: "m1", done: true, current: true), pl("b", meeting: "m2", archived: true)]
-        #expect(LinkLogic.allDone(placements: ps))
-    }
-    @Test func openActiveMeansNotDone() {
-        let ps = [pl("a", meeting: "m1", done: true, current: true), pl("b", .todos)]
-        #expect(!LinkLogic.allDone(placements: ps))
-    }
-    @Test func allArchivedRequiresAllDone() {
-        #expect(LinkLogic.allDone(placements: [pl("a", meeting: "m1", done: true, archived: true, current: true),
-                                               pl("b", meeting: "m2", done: true, archived: true)]))
-        #expect(!LinkLogic.allDone(placements: [pl("a", meeting: "m1", done: true, archived: true, current: true),
-                                                pl("b", meeting: "m2", archived: true)]))
-    }
-    @Test func emptyIsFalse() { #expect(!LinkLogic.allDone(placements: [])) }
-}
-
+@MainActor
 struct TargetTests {
     let meetings = [meeting("m1", "Alpha"), meeting("m2", "Beta"), meeting("m3", "Gamma"), meeting("m4", "Alt", archived: true)]
 
@@ -84,14 +66,18 @@ struct TargetTests {
         #expect(LinkLogic.availableTargets(linkInfo: i, meetings: ms).isEmpty)
     }
 
-    @Test func withoutLinkInfoUsesFallbackCurrent() {
-        let t = LinkLogic.availableTargets(linkInfo: nil, meetings: meetings, currentMeetingId: "m2")
-        #expect(t.map(\.target) == [.meeting("m1"), .meeting("m3"), .todos])
-        let t2 = LinkLogic.availableTargets(linkInfo: nil, meetings: meetings, currentIsTodos: true)
-        #expect(!t2.contains { $0.target == .todos })
+    @Test func withoutLinkInfoAllActiveMeetingsAndTodos() {
+        let t = LinkLogic.availableTargets(linkInfo: nil, meetings: meetings)
+        #expect(t.map(\.target) == [.meeting("m1"), .meeting("m2"), .meeting("m3"), .todos])
+    }
+
+    @Test func emptyTitleFallsBackToMeeting() {
+        let rows = LinkLogic.targetOptions(linkInfo: nil, meetings: [meeting("m1", "")])
+        #expect(rows[1].title == "Meeting")
     }
 }
 
+@MainActor
 struct ScopePromptTests {
     @Test func doneNilOrStandalone() {
         #expect(!LinkLogic.needsDoneScopePrompt(nil))
@@ -129,6 +115,7 @@ struct ScopePromptTests {
     }
 }
 
+@MainActor
 struct PresentationTests {
     @Test func alsoInEntriesBasics() {
         let i = info([pl("a", meeting: "m1", title: "Alpha", current: true),
@@ -164,6 +151,20 @@ struct PresentationTests {
         let e = LinkLogic.alsoInEntries(info([pl("a", current: true), pl("b", meeting: "m2")]))
         #expect(e[0].label == "Meeting")
     }
+    @Test func twoCurrentPlacementsFirstWins() {
+        let i = info([pl("a", meeting: "m1", title: "A", current: true), pl("b", .todos, current: true), pl("c", meeting: "m3", title: "C")])
+        let n = LinkLogic.normalize(i)
+        #expect(n.linked)
+        #expect(n.current?.refId == "a")
+        #expect(n.others.map(\.refId) == ["b", "c"])
+        #expect(LinkLogic.alsoInEntries(i).count == 2)
+    }
+    @Test func normalizeNilAndUnlinked() {
+        let n = LinkLogic.normalize(nil)
+        #expect(!n.linked && n.current == nil && n.others.isEmpty && n.placements.isEmpty && n.id == nil)
+        let u = LinkLogic.normalize(info([pl("a", current: true)]))
+        #expect(!u.linked && u.current?.refId == "a" && u.others.isEmpty && u.id == nil)
+    }
     @Test func invalidLinkInfoTreatedAsStandalone() {
         // linked=true, aber keine aktuelle Ablage -> eigenstaendig, nie werfen
         let noCurrent = LinkInfo(id: "x", linked: true, allDone: false, placements: [pl("a", meeting: "m1"), pl("b", .todos)])
@@ -188,11 +189,6 @@ struct PresentationTests {
         // notificationKey: linked=true ohne gueltige Ablagen -> Fallback
         let k = LinkInfo(id: "X", linked: true, allDone: false, placements: [])
         #expect(LinkLogic.notificationKey(linkInfo: k, refType: .topic, refId: "t") == "topic:t")
-    }
-    @Test func fixedTexts() {
-        #expect(LinkLogic.offlineGateText == "Offline nicht möglich. Verlinken, Erledigen und Löschen brauchen eine Verbindung.")
-        #expect(LinkLogic.notSyncedText == "Noch nicht synchronisiert. Verlinken ist möglich, sobald das Item hochgeladen wurde.")
-        #expect(LinkLogic.allPlacesTakenText == "Bereits an allen Stellen vorhanden.")
     }
     @Test func nonClickableEntry() {
         let e = LinkLogic.alsoInEntries(info([pl("a", current: true), pl("b", meeting: nil)]))
@@ -219,6 +215,7 @@ struct PresentationTests {
     }
 }
 
+@MainActor
 struct TextTests {
     @Test func errorTextsPerCode() {
         func t(_ c: LinkErrorCode, _ a: LinkAction, _ n: String? = nil) -> String {
@@ -228,9 +225,9 @@ struct TextTests {
         #expect(t(.targetNotFound, .link) == "Das Ziel ist nicht mehr verfügbar. Bitte wählen Sie ein anderes Meeting.")
         #expect(t(.alreadyPlaced, .link) == "Dieses Item ist dort bereits vorhanden.")
         #expect(t(.sameLocation, .link) == "Das Element liegt bereits hier.")
-        #expect(t(.notFound, .delete).hasPrefix("Dieses Item existiert nicht mehr."))
-        #expect(t(.privateConfirmRequired, .link).contains("privat"))
-        #expect(t(.notLinked, .unlink).hasPrefix("Dieses Element ist nicht verknüpft."))
+        #expect(t(.notFound, .delete) == "Dieses Item existiert nicht mehr. Die Ansicht wird aktualisiert.")
+        #expect(t(.privateConfirmRequired, .link) == "Dieses Element ist privat. Bitte bestätigen, dass es im Meeting sichtbar sein soll.")
+        #expect(t(.notLinked, .unlink) == "Dieses Element ist nicht verknüpft. Die Ansicht wird aktualisiert.")
         #expect(t(.archivedReadonly, .complete) == "Im Archiv kann nichts verändert werden.")
         #expect(t(.rateLimited, .link) == "Zu viele Aktionen in kurzer Zeit. Bitte warten Sie einen Moment.")
     }
@@ -246,15 +243,36 @@ struct TextTests {
                       pl("c", meeting: "m3", title: "Alt", archived: true)])
         #expect(LinkLogic.linkDialogTitle(.topic) == "Thema verlinken")
         #expect(LinkLogic.linkDialogTitle(.todo) == "ToDo verlinken")
-        #expect(LinkLogic.doneChoiceMessage(title: "T", linkInfo: i).contains("3 Stellen"))
-        #expect(LinkLogic.deleteChoiceMessage(refType: .topic, linkInfo: i).contains("Alpha, Meine ToDos, Alt"))
-        let ev = LinkLogic.deleteEverywhereConfirmMessage(title: "T", linkInfo: i)
-        #expect(ev.contains("allen 3 Stellen"))
-        #expect(ev.contains("archivierten Meeting „Alt“"))
-        #expect(LinkLogic.unlinkConfirmMessage(title: "T", linkInfo: i).contains("startet offen, ohne Ergebnis."))
-        let ev2 = LinkLogic.deleteEverywhereConfirmMessage(title: "T", linkInfo: info([pl("a", current: true), pl("b", .todos)]))
-        #expect(!ev2.contains("archivierten"))
-        let ri = info([pl("a", meeting: "m", title: "A", done: true, current: true), pl("b", .todos, done: true), pl("c", meeting: "n", title: "C")])
-        #expect(LinkLogic.reopenChoiceMessage(title: "T", linkInfo: ri).contains("2 Stellen erledigt (A, Meine ToDos)"))
+        #expect(LinkLogic.doneChoiceTitle == "Wo erledigen?")
+        #expect(LinkLogic.reopenChoiceTitle == "Wo wieder öffnen?")
+        #expect(LinkLogic.unlinkConfirmTitle == "Verknüpfung lösen?")
+        #expect(LinkLogic.deleteChoiceTitle(title: "T") == "„T“ löschen?")
+        #expect(LinkLogic.doneChoiceMessage(title: "T", linkInfo: i) ==
+                "„T“ ist an 3 Stellen vorhanden (Alpha, Meine ToDos, Alt). Soll es überall oder nur hier („Alpha“) erledigt werden?")
+        #expect(LinkLogic.deleteChoiceMessage(refType: .topic, linkInfo: i) ==
+                "Dieses Thema ist an 3 Stellen vorhanden: Alpha, Meine ToDos, Alt. Sie können es nur hier entfernen oder überall löschen.")
+        #expect(LinkLogic.deleteChoiceMessage(refType: .todo, linkInfo: i).hasPrefix("Dieses ToDo ist an 3 Stellen"))
+        #expect(LinkLogic.deleteEverywhereConfirmMessage(title: "T", linkInfo: i) ==
+                "„T“ wird an allen 3 Stellen gelöscht. Zwischenstände, Anhänge, Ansprechpartner-Zuordnungen und KI-Zusammenfassungen werden mitgelöscht. Auch die Ansicht im archivierten Meeting „Alt“ geht verloren. Das kann nicht rückgängig gemacht werden.")
+        let plain = info([pl("a", current: true), pl("b", .todos)])
+        #expect(LinkLogic.deleteEverywhereConfirmMessage(title: "T", linkInfo: plain) ==
+                "„T“ wird an allen 2 Stellen gelöscht. Zwischenstände, Anhänge, Ansprechpartner-Zuordnungen und KI-Zusammenfassungen werden mitgelöscht. Das kann nicht rückgängig gemacht werden.")
+        #expect(LinkLogic.unlinkConfirmMessage(title: "T", linkInfo: i) ==
+                "„T“ wird in „Alpha“ zu einer eigenen Kopie. Danach wirken Änderungen nicht mehr in den anderen Stellen (Meine ToDos, Alt). Zwischenstände und Anhänge bleiben am bisherigen gemeinsamen Item; die neue Kopie startet ohne sie. Die Kopie übernimmt Titel, Beschreibung, Topic-Zuweisungen und Ansprechpartner. Die Kopie startet offen, ohne Ergebnis.")
+        let ri = info([pl("a", meeting: "m", title: "A", done: true, current: true), pl("b", .todos, done: true),
+                       pl("c", meeting: "n", title: "C"), pl("d", meeting: "o", title: "D", done: true, archived: true)])
+        #expect(LinkLogic.reopenChoiceMessage(title: "T", linkInfo: ri) == "„T“ ist an 2 Stellen erledigt (A, Meine ToDos).")
+    }
+    @Test func buttonLabels() {
+        #expect(LinkLogic.scopeButtonDoneHere == "Nur hier erledigen")
+        #expect(LinkLogic.scopeButtonDoneEverywhere == "Überall erledigen")
+        #expect(LinkLogic.scopeButtonReopenHere == "Nur hier öffnen")
+        #expect(LinkLogic.scopeButtonReopenEverywhere == "Überall öffnen")
+        #expect(LinkLogic.scopeButtonDeleteHere == "Nur hier entfernen")
+        #expect(LinkLogic.scopeButtonDeleteEverywhere == "Überall löschen")
+        #expect(LinkLogic.scopeButtonDeleteEverywhereFinal == "Endgültig überall löschen")
+        #expect(LinkLogic.scopeButtonUnlink == "Verknüpfung lösen")
+        #expect(LinkLogic.cancelButton == "Abbrechen")
+        #expect(LinkLogic.allPlacesTakenText == "Bereits an allen Stellen vorhanden.")
     }
 }

@@ -85,15 +85,24 @@ struct LinkPlacement: Codable, Equatable {
 
     init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
-        refType = try c.decode(LinkRefType.self, forKey: .refType)
-        refId = try c.decode(String.self, forKey: .refId)
-        location = try c.decode(LinkLocation.self, forKey: .location)
-        meetingId = try c.decodeIfPresent(String.self, forKey: .meetingId)
-        meetingTitle = try c.decodeIfPresent(String.self, forKey: .meetingTitle)
-        meetingColor = try c.decodeIfPresent(String.self, forKey: .meetingColor)
-        archived = try c.decodeIfPresent(Bool.self, forKey: .archived) ?? false
-        done = try c.decodeIfPresent(Bool.self, forKey: .done) ?? false
-        isCurrent = try c.decodeIfPresent(Bool.self, forKey: .isCurrent) ?? false
+        // Wie W1 (normPlacement): nur ungueltige `location`/fehlende `refId` verwerfen die Ablage;
+        // fehlendes/unbekanntes refType -> Default aus location; falsch typisierte
+        // Textfelder -> nil, Flags -> false.
+        let loc = try c.decode(LinkLocation.self, forKey: .location)
+        let rid = try c.decode(String.self, forKey: .refId)
+        guard !rid.isEmpty else {
+            throw DecodingError.dataCorruptedError(forKey: .refId, in: c, debugDescription: "refId leer")
+        }
+        location = loc
+        refId = rid
+        refType = (try? c.decodeIfPresent(LinkRefType.self, forKey: .refType)) ?? (loc == .todos ? .todo : .topic)
+        let mid = (try? c.decodeIfPresent(String.self, forKey: .meetingId)) ?? nil
+        meetingId = (mid?.isEmpty == false) ? mid : nil
+        meetingTitle = (try? c.decodeIfPresent(String.self, forKey: .meetingTitle)) ?? nil
+        meetingColor = (try? c.decodeIfPresent(String.self, forKey: .meetingColor)) ?? nil
+        archived = ((try? c.decodeIfPresent(Bool.self, forKey: .archived)) ?? nil) ?? false
+        done = ((try? c.decodeIfPresent(Bool.self, forKey: .done)) ?? nil) ?? false
+        isCurrent = ((try? c.decodeIfPresent(Bool.self, forKey: .isCurrent)) ?? nil) ?? false
     }
 }
 
@@ -114,30 +123,26 @@ struct LinkInfo: Codable, Equatable {
 
     enum CodingKeys: String, CodingKey { case id, linked, allDone, placements }
 
-    /// Tolerant: unbekannte/defekte Ablagen werden uebersprungen; fehlendes `linked`/`allDone`
-    /// wird aus den Ablagen abgeleitet.
+    /// Tolerant (wie W1): unbekannte/defekte Ablagen werden uebersprungen; fehlendes oder
+    /// falsch typisiertes `linked`/`allDone` ist false, `id` dann nil. Die Interpretation
+    /// ("verknuepft") liegt ausschliesslich in `LinkLogic.normalize`.
     init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
-        id = try c.decodeIfPresent(String.self, forKey: .id)
+        id = (try? c.decodeIfPresent(String.self, forKey: .id)) ?? nil
         var list: [LinkPlacement] = []
         if var arr = try? c.nestedUnkeyedContainer(forKey: .placements) {
             while !arr.isAtEnd {
                 if let p = try? arr.decode(LinkPlacement.self) {
-                    if !p.refId.isEmpty { list.append(p) }   // ohne refId verwerfen
+                    list.append(p)
                 } else {
                     _ = try? arr.decode(LenientSkip.self)   // Element ueberspringen, Index weiterschieben
                 }
             }
         }
         placements = list
-        linked = try c.decodeIfPresent(Bool.self, forKey: .linked) ?? (list.count >= 2)
-        allDone = try c.decodeIfPresent(Bool.self, forKey: .allDone) ?? LinkLogic.allDone(placements: list)
+        linked = ((try? c.decodeIfPresent(Bool.self, forKey: .linked)) ?? nil) ?? false
+        allDone = ((try? c.decodeIfPresent(Bool.self, forKey: .allDone)) ?? nil) ?? false
     }
-
-    /// Ablage, zu der das umgebende Objekt gehoert.
-    var current: LinkPlacement? { placements.first(where: { $0.isCurrent }) }
-    /// Alle anderen Ablagen.
-    var others: [LinkPlacement] { placements.filter { !$0.isCurrent } }
 }
 
 /// Konsumiert ein beliebiges JSON-Element (Hilfe fuers Ueberspringen defekter Array-Eintraege).

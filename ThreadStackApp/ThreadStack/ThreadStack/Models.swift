@@ -38,6 +38,9 @@ struct Meeting: Identifiable, Codable, Equatable {
 
 // MARK: - Topic
 
+// ACHTUNG: Das Decoding von Topic ist handgeschrieben (Extension unten). Neue Felder
+// muessen in CodingKeys UND in init(from:) ergaenzt werden, sonst gehen sie beim
+// Decodieren stillschweigend verloren (Encoding bleibt synthetisiert).
 struct Topic: Identifiable, Codable, Equatable {
     let id: String
     var meetingId: String?
@@ -70,15 +73,13 @@ struct Topic: Identifiable, Codable, Equatable {
     var resultDateParsed: Date? { parseFlexDate(resultDate) }
 
     // Arbeitspaket A3: additiv, vom Server optional in GET /api/meetings eingebettet
-    // (siehe ProgressModels.swift). Synthesized Codable dekodiert ein optionales
-    // Feld automatisch per decodeIfPresent — fehlt es im JSON (altes Server-Verhalten
-    // bzw. andere Endpoints), bleibt progress einfach nil statt eines Decode-Fehlers.
+    // (siehe ProgressModels.swift). Fehlt das Feld (altes Server-Verhalten bzw. andere
+    // Endpoints), dekodiert `init(from:)` unten per decodeIfPresent zu nil.
     var progress: ProgressSummary?
 
     // Redesign Todo/Task-Übersicht (Arbeitspaket A1): additiv, vom Server optional
     // eingebettet (siehe SummaryModels.swift, Schnittstelle 12). Ältere Server liefern
-    // dieses Feld nicht — synthesized Codable dekodiert es per decodeIfPresent, bleibt
-    // dann einfach nil statt eines Decode-Fehlers.
+    // dieses Feld nicht — `init(from:)` unten dekodiert es per decodeIfPresent zu nil.
     var aiSummary: AISummaryPair?
 
     // Verlinkungskonzept (Paket I1, Schnittstelle 1): additiv. Fälligkeit und Privat-Flag
