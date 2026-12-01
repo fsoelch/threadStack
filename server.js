@@ -2747,20 +2747,12 @@ app.get(BASE || '/', (req, res) => {
   // Reverse-Proxy, der nur BASE_PATH an die App weiterleitet (siehe
   // deploy.sh-Beispielkonfiguration), muss der ausgelieferte Pfad das
   // BASE-Präfix tragen, sonst laden /assets/graph.js/.css, progress.js/.css,
-  // contacts.js/.css und app.js nie.
+  // contacts.js/.css, links.js und app.js nie.
+  // Generische Regel statt Einzel-Ersetzungen: jedes neue Asset (z.B.
+  // links.js) bekommt das Praefix automatisch - eine vergessene Zeile hat
+  // sonst hinter dem Proxy eine leere Seite verursacht.
   if (BASE) {
-    html = html
-      .replace('href="/assets/graph.css"', `href="${BASE}/assets/graph.css"`)
-      .replace('src="/assets/graph.js"', `src="${BASE}/assets/graph.js"`)
-      .replace('href="/assets/progress.css"', `href="${BASE}/assets/progress.css"`)
-      .replace('src="/assets/progress.js"', `src="${BASE}/assets/progress.js"`)
-      .replace('href="/assets/contacts.css"', `href="${BASE}/assets/contacts.css"`)
-      .replace('src="/assets/contacts.js"', `src="${BASE}/assets/contacts.js"`)
-      .replace('href="/assets/momentum.css"', `href="${BASE}/assets/momentum.css"`)
-      .replace('src="/assets/momentum.js"', `src="${BASE}/assets/momentum.js"`)
-      .replace('href="/assets/backup.css"', `href="${BASE}/assets/backup.css"`)
-      .replace('src="/assets/backup.js"', `src="${BASE}/assets/backup.js"`)
-      .replace('src="/assets/app.js"', `src="${BASE}/assets/app.js"`);
+    html = html.replace(/(src|href)="\/assets\//g, `$1="${BASE}/assets/`);
   }
   html = html.replace('</head>',
     `<script>window.__TS_BASE__ = ${JSON.stringify(BASE).replace(/</g, '\\u003c')};</script>\n</head>`);
