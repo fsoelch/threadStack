@@ -37,6 +37,8 @@ struct TodosView: View {
     @EnvironmentObject var summaryStore: SummaryStore
     @EnvironmentObject var offline: OfflineStatusStore
     @State private var discardRequest: OfflineDiscardRequest?
+    // Verlinkungskonzept: Loeschen-Abfrage fuer verknuepfte ToDos aus dem Listen-Edit-Modus.
+    @State private var listDeleteRequest: LinkScopeRequest?
     @State private var search = ""
     @State private var showNew = false
     @State private var hidePrivate = false
@@ -182,6 +184,7 @@ struct TodosView: View {
         #endif
         .sheet(isPresented: $showNew) { TodoFormView() }
         .errorAlert($error)
+        .linkItemDialogs(request: $listDeleteRequest, onError: { self.error = $0 })
         .offlineDiscardDialog($discardRequest) { r in
             Task { do { try await state.deleteTodo(id: r.id) }
                   catch { self.error = error.localizedDescription } }
@@ -224,23 +227,27 @@ struct TodosView: View {
         // Gesperrte Zeilen (offline) kommen über `.deleteDisabled` nie hier an.
         // Lokale Einträge: Verwerfen mit Bestätigung; bei mehreren lokalen Offsets wird nur
         // der erste angefragt (ein Dialog gleichzeitig), Server-Einträge werden direkt gelöscht.
-        var serverIds: [String] = []
+        // Verknuepfte ToDos brauchen die Scope-Abfrage (ein Dialog gleichzeitig): bei Mehrfachauswahl
+        // wird nur das ERSTE verknuepfte ToDo erfragt, weitere verknuepfte bleiben unveraendert
+        // stehen (Aktion wiederholen). Nicht verknuepfte werden direkt geloescht.
+        var plain: [LinkScopeRequest] = []
         for index in offsets {
             let t = list[index]
             switch OfflineGating.deleteMode(id: t.id, isOffline: offline.isOffline) {
-            case .server: serverIds.append(t.id)
+            case .server:
+                let r = LinkScopeRequest(kind: .delete, ref: ItemRef(refType: .todo, refId: t.id),
+                                         meetingId: nil, title: t.title, linkInfo: t.linkInfo)
+                if LinkUILogic.deleteNeedsScope(t.linkInfo, supportsLinking: state.supportsLinking) {
+                    if listDeleteRequest == nil { listDeleteRequest = r }
+                } else {
+                    plain.append(r)
+                }
             case .discardLocal:
                 if discardRequest == nil { discardRequest = offline.discardRequest(forEntityId: t.id, title: t.title) }
             case .disabled: break
             }
         }
-        guard !serverIds.isEmpty else { return }
-        Task {
-            for id in serverIds {
-                do { try await state.deleteTodo(id: id) }
-                catch { self.error = error.localizedDescription }
-            }
-        }
+        for r in plain { LinkItemExecutor.run(r, scope: .here, state: state) { self.error = $0 } }
     }
 }
 
@@ -267,13 +274,40 @@ struct TodoRowView: View {
     @State private var discardRequest: OfflineDiscardRequest?
     @State private var showEdit = false
     @State private var showComplete = false
+    @State private var completeScope: LinkScope = .here
+    @State private var showLink = false
     @State private var showMove = false
     @State private var showThemes = false
     @State private var showSnooze = false
     @State private var showPush   = false
+    @State private var scopeRequest: LinkScopeRequest?
     @State private var error: String?
 
     private var themeLinks: [(theme: Theme, link: ThemeLink)] { state.themeLinks(for: todo.id) }
+
+    // Verlinkungskonzept (I3): ohne `supportsLinking` (alter Server) wird `linkInfo` ignoriert.
+    private var supportsLinking: Bool { state.supportsLinking }
+    private var linkInfo: LinkInfo? { LinkUILogic.effectiveLinkInfo(todo.linkInfo, supportsLinking: supportsLinking) }
+    private var showsUnlink: Bool {
+        LinkUILogic.showsUnlink(todo.linkInfo, supportsLinking: supportsLinking, isReadOnly: false)
+    }
+
+    /// Link-Aktionen dieser Zeile (EIN gemeinsamer Baustein, siehe `LinkItemActions`).
+    private var linkActions: LinkItemActions {
+        LinkItemActions(state: state, ref: ItemRef(refType: .todo, refId: todo.id), meetingId: nil,
+                        title: todo.title, linkInfo: todo.linkInfo, scopeRequest: $scopeRequest,
+                        onError: { self.error = $0 })
+    }
+
+    /// Erledigen: bei verknuepftem Item mit anderen offenen Stellen erst "Wo erledigen?" (K4).
+    private func requestComplete() {
+        linkActions.requestComplete { completeScope = .here; showComplete = true }
+    }
+
+    private func requestReopen() { linkActions.requestReopen() }
+
+    private func requestUnlink() { linkActions.requestUnlink() }
+
     private var summaryRef: String { "todo:\(todo.id)" }
 
     // Offline-Gating: lokale/ausstehende Einträge und Offline-Modus.
@@ -287,8 +321,7 @@ struct TodoRowView: View {
     private func performDelete() {
         switch gate.deleteMode {
         case .server:
-            Task { do { try await state.deleteTodo(id: todo.id) }
-                  catch { self.error = error.localizedDescription } }
+            linkActions.requestDelete()
         case .discardLocal:
             discardRequest = offline.discardRequest(forEntityId: todo.id, title: todo.title)
         case .disabled(let reason):
@@ -319,6 +352,7 @@ struct TodoRowView: View {
         .listRowSeparator(.hidden)
         .listRowBackground(Color.clear)
         .opacity(todo.isSnoozed ? 0.7 : 1)
+        .linkHighlight(refId: todo.id)
         .onAppear {
             if TodoOverviewLogic.shouldStartPolling(done: todo.done, isReadOnly: false, pair: aiSummary) {
                 Task { await summaryStore.poll(refs: [summaryRef]) }
@@ -334,15 +368,12 @@ struct TodoRowView: View {
             .offlineGated(gate.deleteDisabledReason)
 
             if !todo.done {
-                Button { showComplete = true } label: {
+                Button { requestComplete() } label: {
                     Label("Erledigt", systemImage: "checkmark.circle")
                 }.tint(.green)
                 .offlineGated(gate.serverActionReason)
             } else {
-                Button {
-                    Task { do { try await state.reopenTodo(id: todo.id) }
-                          catch { self.error = error.localizedDescription } }
-                } label: { Label("Öffnen", systemImage: "arrow.uturn.left") }
+                Button { requestReopen() } label: { Label("Öffnen", systemImage: "arrow.uturn.left") }
                 .offlineGated(gate.serverActionReason)
             }
         }
@@ -355,11 +386,28 @@ struct TodoRowView: View {
         .contentShape(Rectangle())
         .onTapGesture { requestEdit() }
         .accessibilityAction(named: "Bearbeiten") { requestEdit() }
+        .accessibilityAction(named: LinkUILogic.accessibilityActionLink) {
+            guard supportsLinking else { return }
+            if let reason = gate.serverActionReason { state.showToast(reason) } else { showLink = true }
+        }
+        .linkItemDialogs(request: $scopeRequest,
+                         onComplete: { scope in completeScope = scope; showComplete = true },
+                         onError: { self.error = $0 })
         .contextMenu {
             Button { requestEdit() } label: { Label("Bearbeiten", systemImage: "pencil") }
                 .offlineGated(gate.editReason)
             Button { showThemes  = true } label: { Label("Topic zuweisen", systemImage: "tag") }
                 .offlineGated(gate.serverActionReason)
+            if supportsLinking {
+                Button { showLink = true } label: { Label(LinkUILogic.menuLink, systemImage: "link") }
+                    .offlineGated(gate.serverActionReason)
+                if showsUnlink {
+                    Button { requestUnlink() } label: {
+                        Label(LinkUILogic.menuUnlink, systemImage: "link.badge.plus")
+                    }
+                    .offlineGated(gate.serverActionReason)
+                }
+            }
             Button { showMove    = true } label: { Label("In Meeting verschieben", systemImage: "arrow.right") }
                 .offlineGated(gate.serverActionReason)
             if !todo.done {
@@ -373,15 +421,12 @@ struct TodoRowView: View {
             .offlineGated(gate.serverActionReason)
             Divider()
             if !todo.done {
-                Button { showComplete = true } label: {
+                Button { requestComplete() } label: {
                     Label("Als erledigt markieren", systemImage: "checkmark.circle")
                 }
                 .offlineGated(gate.serverActionReason)
             } else {
-                Button {
-                    Task { do { try await state.reopenTodo(id: todo.id) }
-                          catch { self.error = error.localizedDescription } }
-                } label: { Label("Wieder öffnen", systemImage: "arrow.uturn.left") }
+                Button { requestReopen() } label: { Label("Wieder öffnen", systemImage: "arrow.uturn.left") }
                 .offlineGated(gate.serverActionReason)
             }
             Divider()
@@ -391,7 +436,11 @@ struct TodoRowView: View {
             .offlineGated(gate.deleteDisabledReason)
         }
         .sheet(isPresented: $showEdit)     { TodoFormView(todo: todo) }
-        .sheet(isPresented: $showComplete) { TodoCompleteSheet(todo: todo) }
+        .sheet(isPresented: $showComplete) { TodoCompleteSheet(todo: todo, scope: completeScope, linkInfo: linkInfo) }
+        .sheet(isPresented: $showLink) {
+            LinkItemSheet(ref: ItemRef(refType: .todo, refId: todo.id), title: todo.title,
+                          linkInfo: todo.linkInfo, isPrivate: todo.isPrivate)
+        }
         .sheet(isPresented: $showMove)     { MoveItemSheet(type: .todo(id: todo.id)) }
         .sheet(isPresented: $showThemes)   { ThemeLinkSheet(refType: "todo", refId: todo.id, title: todo.title) }
         .sheet(isPresented: $showSnooze)   {
@@ -438,8 +487,8 @@ struct TodoRowView: View {
 
                     if (!todo.done && todo.dueDateFormatted != nil) || pendingSummary != nil {
                         HStack(spacing: 4) {
-                            if !todo.done, let due = todo.dueDateFormatted {
-                                dueBadge(text: due, status: todo.dueStatus)
+                            if !todo.done, todo.dueDateFormatted != nil {
+                                DueBadgeView(dueDate: todo.dueDate)
                             }
                             // Offline-Kennzeichnung neben dem Fälligkeits-Badge.
                             if let pendingSummary {
@@ -457,15 +506,13 @@ struct TodoRowView: View {
                         Label("Wacht auf am \(wake)", systemImage: "moon.zzz.fill")
                             .scaledFont(.caption2).foregroundStyle(.secondary)
                     }
-                    // Hinweis (siehe Abschlussbericht Paket A3): eine "Aus
-                    // Meetings"-Gruppe (Topics mit `isTodo == true` aus allen
-                    // Meetings) existiert in `TodosView.swift`/`state.todos`
-                    // nicht — `state.todos` liefert ausschließlich
-                    // eigenständige `TodoItem`s (`GET /api/todos`). Die
-                    // bestehende Herkunfts-Kennzeichnung für aus Themen
-                    // stammende Todos lebt in `ThemeDetailScreen`
-                    // (`ThemesView.swift`, außerhalb dieser Datei-
-                    // Eigentümerschaft) — hier daher bewusst NICHT dupliziert.
+                    // Verlinkungskonzept (A-ARCH-9/K9): Es gibt keine separate Gruppe "aus
+                    // Meetings" mehr - ehemalige "Als Todo"-Themen erscheinen hier als normale
+                    // Eintraege mit "Auch in"-Zeile. Ohne `supportsLinking` bleibt die Zeile weg.
+                    if supportsLinking {
+                        LinkedPlacementsHintView(linkInfo: linkInfo)
+                        OnlyHereDoneBadge(linkInfo: linkInfo)
+                    }
                     if !themeLinks.isEmpty {
                         ScrollView(.horizontal, showsIndicators: false) {
                             HStack(spacing: 4) {
@@ -506,26 +553,6 @@ struct TodoRowView: View {
         }
     }
 
-    @ViewBuilder
-    private func dueBadge(text: String, status: DueStatus) -> some View {
-        let (bg, fg, label): (Color, Color, String) = {
-            switch status {
-            case .overdue: return (DS.dangerBg, DS.dangerFg, "Überfällig: \(text)")
-            case .today:   return (DS.warningBg, DS.warningFg, "Heute: \(text)")
-            default:       return (DS.accentLight, DS.accentDark, "Fällig: \(text)")
-            }
-        }()
-        HStack(spacing: 3) {
-            Image(systemName: "calendar").font(.system(size: 9))
-            Text(label)
-        }
-        .scaledFont(.caption2).fontWeight(.medium)
-        .padding(.horizontal, 6).padding(.vertical, 2)
-        .background(bg)
-        .foregroundStyle(fg)
-        .clipShape(Capsule())
-    }
-
     private func themeChip(_ title: String) -> some View {
         HStack(spacing: 3) {
             Image(systemName: "tag.fill").font(.system(size: 8))
@@ -543,6 +570,9 @@ struct TodoRowView: View {
 
 struct TodoCompleteSheet: View {
     let todo: TodoItem
+    /// Verlinkungskonzept: Geltungsbereich (Standard `.here` = Verhalten wie bisher).
+    var scope: LinkScope = .here
+    var linkInfo: LinkInfo? = nil
     @EnvironmentObject var state: AppState
     @Environment(\.dismiss) var dismiss
     @State private var result = ""
@@ -553,6 +583,7 @@ struct TodoCompleteSheet: View {
     var body: some View {
         NavigationStack {
             Form {
+                LinkScopeContextSection(scope: scope, linkInfo: linkInfo)
                 Section("Ergebnis") { TextEditor(text: $result).frame(minHeight: 80) }
                 Section("Datum") {
                     DatePicker("Erledigt am", selection: $resultDate, displayedComponents: .date)
@@ -575,10 +606,17 @@ struct TodoCompleteSheet: View {
         let fmt = ISO8601DateFormatter(); fmt.formatOptions = [.withFullDate]
         Task {
             do {
+                let toastsBefore = state.toastQueue.count
                 try await state.completeTodo(id: todo.id, result: result,
-                                             resultDate: fmt.string(from: resultDate))
+                                             resultDate: fmt.string(from: resultDate),
+                                             scope: scope)
+                LinkScopeContextSection.showDoneToast(state: state, scope: scope, linkInfo: linkInfo,
+                                                      toastsBefore: toastsBefore)
                 dismiss()
-            } catch { self.error = error.localizedDescription; loading = false }
+            } catch {
+                self.error = LinkUILogic.errorMessage(error, action: .complete)
+                loading = false
+            }
         }
     }
 }

@@ -13,6 +13,7 @@ const {
   isArchived,
   archivedAt,
   isTopicArchived,
+  archivedTopicIds,
   archivedFlags,
   archive,
   restore,
@@ -175,6 +176,31 @@ test('isTopicArchived: topics -> meetings -> archive_state', (t) => {
   assert.equal(isTopicArchived(db, 't1'), true);
   assert.equal(isTopicArchived(db, 't2'), false);
   assert.equal(isTopicArchived(db, 'does-not-exist'), false);
+});
+
+test('archivedTopicIds: Batch-Variante, identisch zu isTopicArchived, eine Query', (t) => {
+  const { db, dir } = tempDb();
+  t.after(() => cleanup(dir));
+  insertMeeting(db, { id: 'm1' });
+  insertMeeting(db, { id: 'm2' });
+  insertTopic(db, { id: 't1', meetingId: 'm1' });
+  insertTopic(db, { id: 't2', meetingId: 'm2' });
+  insertTopic(db, { id: 't3', meetingId: 'm1' });
+  archive(db, 'u1', 'meeting', 'm1', new Date().toISOString());
+
+  const ids = ['t1', 't2', 't3', 't1', 'does-not-exist'];
+  let prepares = 0;
+  const original = db.prepare.bind(db);
+  db.prepare = (sql) => { prepares += 1; return original(sql); };
+  let got;
+  try { got = archivedTopicIds(db, ids); } finally { db.prepare = original; }
+  assert.equal(prepares, 1);
+  assert.deepEqual([...got].sort(), ['t1', 't3']);
+  for (const id of ids) assert.equal(got.has(id), isTopicArchived(db, id));
+
+  assert.equal(archivedTopicIds(db, []).size, 0);
+  assert.equal(archivedTopicIds(db, null).size, 0);
+  assert.equal(archivedTopicIds(db, [null, 42, '']).size, 0);
 });
 
 // ── archivedFlags (Batch, kein N+1) ────────────────────────────

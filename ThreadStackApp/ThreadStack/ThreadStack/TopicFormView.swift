@@ -23,12 +23,20 @@ enum TopicSaveTarget: Equatable {
 /// Aufwach-Uhrzeit) — siehe `TodoFormDetailsSummary` (analoges Muster für
 /// `TodoFormView`), hier auf die für Themen relevanten Felder reduziert.
 enum TopicFormDetailsSummary {
-    static func summaryText(hasSnooze: Bool, snoozeDateText: String) -> String? {
-        hasSnooze ? "Schlafen bis \(snoozeDateText)" : nil
+    /// Verlinkungskonzept (K8): Faelligkeit/Privat gibt es auch an Themen - gleiche Kurzfassung
+    /// wie `TodoFormDetailsSummary` (die neuen Parameter haben Defaults, Altaufrufe bleiben gueltig).
+    static func summaryText(hasSnooze: Bool, snoozeDateText: String,
+                            hasDueDate: Bool = false, dueDateText: String = "",
+                            isPrivate: Bool = false) -> String? {
+        var parts: [String] = []
+        if hasDueDate { parts.append("Fällig am \(dueDateText)") }
+        if hasSnooze { parts.append("Schlafen bis \(snoozeDateText)") }
+        if isPrivate { parts.append("Privat") }
+        return parts.isEmpty ? nil : parts.joined(separator: ", ")
     }
 
-    static func isExpandedByDefault(hasSnooze: Bool) -> Bool {
-        hasSnooze
+    static func isExpandedByDefault(hasSnooze: Bool, hasDueDate: Bool = false, isPrivate: Bool = false) -> Bool {
+        hasSnooze || hasDueDate || isPrivate
     }
 
     static func shortGermanDate(_ date: Date) -> String {
@@ -58,6 +66,8 @@ struct TopicFormView: View {
     @StateObject private var createDescriptionController = KnowledgeEditorController()
     @State private var createDescriptionContentLoaded = false
     @State private var isTodo = false
+    // Verlinkungskonzept (K8): Faelligkeit/Privat auch an Themen (nur mit `supportsLinking`).
+    @State private var duePrivate = DueAndPrivateValue()
     @State private var hasSnooze = false
     @State private var snoozeDate = Date()
     @State private var snoozeHasTime = false
@@ -97,7 +107,10 @@ struct TopicFormView: View {
 
     private var detailsSummaryText: String? {
         TopicFormDetailsSummary.summaryText(
-            hasSnooze: hasSnooze, snoozeDateText: TopicFormDetailsSummary.shortGermanDate(snoozeDate)
+            hasSnooze: hasSnooze, snoozeDateText: TopicFormDetailsSummary.shortGermanDate(snoozeDate),
+            hasDueDate: supportsLinking && duePrivate.hasDueDate,
+            dueDateText: TopicFormDetailsSummary.shortGermanDate(duePrivate.dueDate),
+            isPrivate: supportsLinking && duePrivate.isPrivate
         )
     }
 
@@ -107,6 +120,8 @@ struct TopicFormView: View {
     }
 
     // MARK: Offline-Modus — siehe `TodoFormView` (identisches Verhalten)
+
+    private var supportsLinking: Bool { state.supportsLinking }
 
     private var isLocalEntry: Bool { topic.map { OfflineGating.isLocal($0.id) } ?? false }
     private var editBlockedReason: String? {
@@ -152,8 +167,12 @@ struct TopicFormView: View {
                         progressSection
                     }
                 }
-                Section {
-                    Toggle("Als Todo markieren", isOn: $isTodo)
+                if !supportsLinking {
+                    // Alter Server: Verhalten wie bisher. Mit Verlinkungskonzept entfaellt der
+                    // Toggle (A-ARCH-9; stattdessen "Verlinken" im Menue, Faelligkeit unter "Weitere Details").
+                    Section {
+                        Toggle("Als Todo markieren", isOn: $isTodo)
+                    }
                 }
                 // Positionierung vereinheitlicht mit `TodoFormView`: immer
                 // direkt vor "Weitere Details" (Code-Review Fund 2).
@@ -265,6 +284,12 @@ struct TopicFormView: View {
 
     @ViewBuilder
     private var detailsGroupContent: some View {
+        if supportsLinking {
+            // Gemeinsamer Baustein mit dem ToDo-Formular (K8). Faelligkeit/Privat laufen ueber
+            // `updateTopic`/`createTopicReturning` (auch ueber die Offline-Outbox) - kein Sperren noetig.
+            DueAndPrivateSection(value: $duePrivate,
+                                 dueFootnote: "Themen mit Fälligkeit zeigen ein Fälligkeits-Badge.")
+        }
         Toggle("😴 Schlafen bis", isOn: $hasSnooze)
         if hasSnooze {
             DatePicker("Wacht auf am", selection: $snoozeDate, displayedComponents: .date)
@@ -301,6 +326,13 @@ struct TopicFormView: View {
         await progressComposer.commit(store: progressStore, refType: "topic", refId: refId, hasSnooze: hasSnooze)
     }
 
+    /// Erinnerung mit den Formularwerten ueber die gemeinsame Quelle (`AppState.rescheduleReminder`).
+    private func scheduleReminder(base: Topic, title: String, snooze: String?, due: String?, isPrivate: Bool) {
+        var item = base
+        item.title = title; item.snoozedUntil = snooze; item.dueDate = due; item.isPrivate = isPrivate
+        state.rescheduleReminder(topic: item, meetingId: meetingId)
+    }
+
     private func handleCancelTapped() {
         if progressComposer.isDirty {
             showDiscardConfirm = true
@@ -314,30 +346,17 @@ struct TopicFormView: View {
         title = t.title
         description = t.description
         isTodo = t.isTodo
+        duePrivate = DueAndPrivateValue(dueString: t.dueDate, isPrivate: t.isPrivate)
         if let s = t.snoozedUntil, !s.isEmpty {
             if s.count > 10, let d = parseFlexDate(s) {
                 hasSnooze = true; snoozeDate = d; snoozeHasTime = true
-            } else if let d = Self.parseDate(s) {
+            } else if let d = DateOnlyFormat.parse(s) {
                 hasSnooze = true; snoozeDate = d
             }
         }
-        detailsExpanded = TopicFormDetailsSummary.isExpandedByDefault(hasSnooze: hasSnooze)
-    }
-
-    private static func parseDate(_ s: String) -> Date? {
-        let f = DateFormatter()
-        f.locale = Locale(identifier: "en_US_POSIX")
-        f.calendar = Calendar(identifier: .gregorian)
-        f.dateFormat = "yyyy-MM-dd"
-        return f.date(from: String(s.prefix(10)))
-    }
-
-    private static func formatDate(_ d: Date) -> String {
-        let f = DateFormatter()
-        f.locale = Locale(identifier: "en_US_POSIX")
-        f.calendar = Calendar(identifier: .gregorian)
-        f.dateFormat = "yyyy-MM-dd"
-        return f.string(from: d)
+        detailsExpanded = TopicFormDetailsSummary.isExpandedByDefault(
+            hasSnooze: hasSnooze, hasDueDate: supportsLinking && duePrivate.hasDueDate,
+            isPrivate: supportsLinking && duePrivate.isPrivate)
     }
 
     /// Liefert die zu speichernde Beschreibung als HTML — siehe
@@ -351,10 +370,15 @@ struct TopicFormView: View {
     private func save() {
         loading = true
         let snooze: String? = hasSnooze
-            ? (snoozeHasTime ? ISO8601DateFormatter().string(from: snoozeDate) : Self.formatDate(snoozeDate))
+            ? (snoozeHasTime ? ISO8601DateFormatter().string(from: snoozeDate) : DateOnlyFormat.format(snoozeDate))
             : nil
-        let notificationTitle = title
-        let fireAt: Date? = (hasSnooze && snoozeHasTime) ? snoozeDate : nil
+        let formTitle = title
+        // Verlinkungskonzept: Faelligkeit/Privat nur mit Capability senden (alter Server kennt sie nicht).
+        // Leerer String loescht eine bestehende Faelligkeit serverseitig.
+        let due: String? = supportsLinking
+            ? duePrivate.dueStringForUpdate(hadDueDate: !(topic?.dueDate ?? "").isEmpty) : nil
+        let priv: Bool? = supportsLinking ? duePrivate.isPrivate : nil
+        let dueForReminder: String? = supportsLinking ? duePrivate.dueString : topic?.dueDate
         Task {
             let descriptionHTML = await resolveDescriptionHTML()
             do {
@@ -366,10 +390,11 @@ struct TopicFormView: View {
                         meetingId: meetingId, id: t.id,
                         title: title, description: descriptionHTML,
                         done: t.done, result: t.result, resultDate: t.resultDate,
-                        isTodo: isTodo, snoozedUntil: snooze
+                        isTodo: isTodo, snoozedUntil: snooze, dueDate: due, isPrivate: priv
                     )
                     savedId = t.id
-                    NotificationScheduler.shared.reschedule(id: "topic-\(meetingId)-\(t.id)", title: notificationTitle, fireAt: fireAt)
+                    scheduleReminder(base: t, title: formTitle, snooze: snooze, due: dueForReminder,
+                                     isPrivate: priv ?? t.isPrivate)
                 case .update(let existingId):
                     // Ein vorheriger Speicherversuch hat das Thema bereits
                     // angelegt (nur der Zwischenstand-Commit ist danach
@@ -378,19 +403,26 @@ struct TopicFormView: View {
                         meetingId: meetingId, id: existingId,
                         title: title, description: descriptionHTML,
                         done: false, result: "", resultDate: "",
-                        isTodo: isTodo, snoozedUntil: snooze
+                        isTodo: isTodo, snoozedUntil: snooze, dueDate: due, isPrivate: priv
                     )
                     savedId = existingId
-                    NotificationScheduler.shared.reschedule(id: "topic-\(meetingId)-\(existingId)", title: notificationTitle, fireAt: fireAt)
+                    if let known = state.meetings.first(where: { $0.id == meetingId })?.topics.first(where: { $0.id == existingId }) {
+                        scheduleReminder(base: known, title: formTitle, snooze: snooze, due: dueForReminder,
+                                         isPrivate: priv ?? known.isPrivate)
+                    } else {
+                        // Item (noch) nicht im Bestand (z.B. lokal): Gesamt-Resync statt stillem Nichtstun.
+                        state.resyncSnoozeNotifications()
+                    }
                 case .create:
                     let created = try await state.createTopicReturning(
                         meetingId: meetingId, title: title,
                         description: descriptionHTML, isTodo: isTodo,
-                        snoozedUntil: snooze
+                        snoozedUntil: snooze, dueDate: due, isPrivate: priv
                     )
                     savedId = created.id
                     createdId = created.id
-                    NotificationScheduler.shared.reschedule(id: "topic-\(meetingId)-\(created.id)", title: notificationTitle, fireAt: fireAt)
+                    scheduleReminder(base: created, title: formTitle, snooze: snooze, due: dueForReminder,
+                                     isPrivate: priv ?? created.isPrivate)
                 }
                 // Das Anlegen/Aktualisieren ist an dieser Stelle bereits
                 // serverseitig erfolgt — ein Fehler beim optionalen

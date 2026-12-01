@@ -14,5 +14,6 @@ test('GET /api/sync/capabilities: 401 ohne Login, 200 mit Vertragsinhalt', async
   const agent = await login(request, app, admin.username, admin.password);
   const res = await agent.get('/api/sync/capabilities');
   assert.equal(res.status, 200);
-  assert.deepEqual(res.body, { idempotentCreate: { version: 1, refTypes: ['todo', 'topic'] }, capturedAt: true });
+  assert.deepEqual(res.body, { idempotentCreate: { version: 1, refTypes: ['todo', 'topic'] }, capturedAt: true,
+    linking: { version: 1, modes: ['copy', 'linked'], scopes: ['here', 'everywhere'] } });
 });

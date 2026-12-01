@@ -227,3 +227,47 @@ test('restoreFromFile: kopiert nur Tabellen, die in Live-Schema UND Quelle exist
   const evilExists = liveDb.prepare("SELECT name FROM sqlite_master WHERE type='table' AND name='evil_table'").get();
   assert.equal(evilExists, undefined);
 });
+
+test('restoreFromFile: werfende Nachbearbeitung/Reparatur (Hook) -> Revert, dbState reverted, Bestand wie vor dem Restore', async (t) => {
+  const dir = tempDir();
+  t.after(() => cleanup(dir));
+  const liveDb = new Database(path.join(dir, 'live.db'));
+  liveDb.exec(REQUIRED_SCHEMA);
+  liveDb.prepare("INSERT INTO users VALUES ('u1','live-vorher')").run();
+  const backupsDir = path.join(dir, 'backups');
+  const sourcePath = path.join(dir, 'restore-source.sqlite');
+  makeValidBackupFile(sourcePath, { userTitle: 'aus-backup' });
+
+  let calls = 0;
+  let caught;
+  await assert.rejects(
+    restoreFromFile(liveDb, {
+      sourcePath, backupsDir,
+      // 1. Aufruf (nach Restore) wirft, 2. Aufruf (nach Revert) gelingt.
+      rebuildSearchIndex: () => { calls++; if (calls === 1) throw new Error('Reparatur kaputt'); },
+    }),
+    (err) => { caught = err; return err instanceof RestoreFailedError; }
+  );
+  assert.equal(caught.dbState, 'reverted');
+  assert.equal(caught.reverted, true);
+  assert.equal(calls, 2);
+  assert.equal(liveDb.prepare('SELECT username FROM users WHERE id=?').get('u1').username, 'live-vorher');
+});
+
+test('restoreFromFile: werfende Reparatur UND werfender Revert-Hook -> needs_manual_recovery', async (t) => {
+  const dir = tempDir();
+  t.after(() => cleanup(dir));
+  const liveDb = new Database(path.join(dir, 'live.db'));
+  liveDb.exec(REQUIRED_SCHEMA);
+  liveDb.prepare("INSERT INTO users VALUES ('u1','live-vorher')").run();
+  const backupsDir = path.join(dir, 'backups');
+  const sourcePath = path.join(dir, 'restore-source.sqlite');
+  makeValidBackupFile(sourcePath);
+  let caught;
+  await assert.rejects(
+    restoreFromFile(liveDb, { sourcePath, backupsDir, rebuildSearchIndex: () => { throw new Error('x'); } }),
+    (err) => { caught = err; return err instanceof RestoreFailedError; }
+  );
+  assert.equal(caught.dbState, 'needs_manual_recovery');
+  assert.equal(caught.reverted, false);
+});

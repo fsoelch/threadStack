@@ -184,6 +184,38 @@ final class AppState: ObservableObject {
     var offlineSnapshots: OfflineSnapshotStore?
     /// Liefert den NWPath-Zustand des `ConnectivityMonitor` (Standard: Pfad vorhanden).
     var pathSatisfied: () -> Bool = { true }
+    /// Verlinkungskonzept (I2): Server meldet `linking` in GET /sync/capabilities. Standard false
+    /// (alter Server / nie ermittelt) = keine scope-Parameter, Verlinken-Aktionen aus. Der letzte bekannte
+    /// Wert wird persistiert (siehe unten) und beim Start/Login wiederhergestellt, bis ein Online-Refresh
+    /// ihn bestaetigt oder aendert.
+    @Published private(set) var supportsLinking = false
+    /// Persistenter Speicher des letzten bekannten Capability-Werts, an Server-URL + Nutzer gebunden
+    /// (Story 12: Kaltstart offline). Enthaelt nur normalisierte Server-URL, Nutzer-ID und ein Flag;
+    /// wird beim Logout geloescht. Test-Seam: eigener Speicher je Test.
+    var linkingCapabilityDefaults: UserDefaults = .standard
+    private static let linkingCapabilityKey = "linkingCapability.v1"
+    private var linkingCapabilityScope: String? {
+        guard let uid = currentUser?.id else { return nil }
+        return OfflineScope.normalize(serverURL: serverURL) + "|" + uid
+    }
+    /// Uebernimmt den gespeicherten Wert, falls er zu Server und Nutzer passt (sonst false).
+    func restoreLinkingCapability() {
+        guard let scope = linkingCapabilityScope,
+              let stored = linkingCapabilityDefaults.dictionary(forKey: Self.linkingCapabilityKey),
+              stored["scope"] as? String == scope, let v = stored["supported"] as? Bool else {
+            supportsLinking = false
+            return
+        }
+        supportsLinking = v
+    }
+    private func persistLinkingCapability() {
+        guard let scope = linkingCapabilityScope else { return }
+        linkingCapabilityDefaults.set(["scope": scope, "supported": supportsLinking], forKey: Self.linkingCapabilityKey)
+    }
+    private func clearLinkingCapability() {
+        linkingCapabilityDefaults.removeObject(forKey: Self.linkingCapabilityKey)
+        supportsLinking = false
+    }
     /// Nur im Speicher (nie persistiert): Zugangsdaten nach lokalem Biometrie-Nachweis, solange offline
     /// gestartet wurde. Geloescht bei Anmeldung, Logout und Wechsel in den Hintergrund.
     var offlineUnlockCredentials: StoredCredentials?
@@ -466,6 +498,7 @@ final class AppState: ObservableObject {
             }
         }
         currentUser = user
+        restoreLinkingCapability()
         offlineUnlockCredentials = nil
         loginNotice = nil
         beforeActivation()
@@ -522,6 +555,7 @@ final class AppState: ObservableObject {
         // ankam (offline/Fehler) - sonst uebernaehme bootstrap() die Sitzung ohne Passwort/Biometrie.
         clearLocalSessionCookies()
         currentUser = nil; meetings = []; todos = []; themes = []; knowledgePages = []; contacts = []
+        clearLinkingCapability()
         contactCategories = []
         stackFrames = []; stackDepth = 0
         driftIds = []; cmiByMeeting = [:]
@@ -606,6 +640,7 @@ final class AppState: ObservableObject {
     private func enterOffline(marker: OfflineSessionMarker) -> Bool {
         guard let offline, (try? offline.enterOffline(marker: marker)) == true else { return false }
         currentUser = marker.user
+        restoreLinkingCapability()
         return true
     }
 
@@ -866,18 +901,24 @@ final class AppState: ObservableObject {
     // MARK: - Topics
 
     func createTopic(meetingId: String, title: String, description: String,
-                     isTodo: Bool = false, snoozedUntil: String? = nil) async throws {
+                     isTodo: Bool = false, snoozedUntil: String? = nil,
+                     dueDate: String? = nil, isPrivate: Bool? = nil) async throws {
         _ = try await createTopicReturning(meetingId: meetingId, title: title, description: description,
-                                            isTodo: isTodo, snoozedUntil: snoozedUntil)
+                                            isTodo: isTodo, snoozedUntil: snoozedUntil,
+                                            dueDate: dueDate, isPrivate: isPrivate)
     }
 
     @discardableResult
     func createTopicReturning(meetingId: String, title: String, description: String,
-                     isTodo: Bool = false, snoozedUntil: String? = nil) async throws -> Topic {
+                     isTodo: Bool = false, snoozedUntil: String? = nil,
+                     dueDate: String? = nil, isPrivate: Bool? = nil) async throws -> Topic {
         let payload = PendingTopicPayload(meetingId: meetingId, title: title, descriptionHTML: description,
-                                          isTodo: isTodo, snoozedUntil: snoozedUntil)
+                                          isTodo: isTodo, snoozedUntil: snoozedUntil,
+                                          dueDate: dueDate, isPrivate: isPrivate)
         var body: [String: Any] = ["title": title, "description": description, "isTodo": isTodo]
         if let s = snoozedUntil { body["snoozedUntil"] = s }
+        if let dueDate { body["dueDate"] = dueDate }
+        if let isPrivate { body["isPrivate"] = isPrivate }
         let t: Topic = try await postCreate("/meetings/\(meetingId)/topics", body: body,
                                             validate: { try OfflineLocalValidation.validate(payload) },
                                             enqueue: { off, token, at in
@@ -892,29 +933,37 @@ final class AppState: ObservableObject {
     func updateTopic(meetingId: String, id: String,
                      title: String, description: String,
                      done: Bool, result: String, resultDate: String,
-                     isTodo: Bool, snoozedUntil: String?) async throws {
+                     isTodo: Bool, snoozedUntil: String?,
+                     dueDate: String? = nil, isPrivate: Bool? = nil) async throws {
         let target = try localTarget(refType: "topic", id: id)
         if let offline = target.local {
             let p = PendingTopicPayload(meetingId: meetingId, title: title, descriptionHTML: description,
-                                        isTodo: isTodo, snoozedUntil: snoozedUntil)
+                                        isTodo: isTodo, snoozedUntil: snoozedUntil,
+                                        dueDate: dueDate, isPrivate: isPrivate)
             try OfflineLocalValidation.validate(p)
             try updateLocalEntity(offline, entityId: id, payload: .topic(p))
             return
         }
         let id = target.id
-        try await requestOK("PUT", "/meetings/\(meetingId)/topics/\(id)", body: [
+        var body: [String: Any] = [
             "title": title, "description": description, "done": done,
             "result": result, "resultDate": resultDate,
             "isTodo": isTodo, "snoozedUntil": Self.nullable(snoozedUntil)
-        ])
+        ]
+        // Verlinkungskonzept (Schnittstelle 3): nur senden, wenn gesetzt (alter Server kennt sie nicht).
+        if let dueDate { body["dueDate"] = dueDate }
+        if let isPrivate { body["isPrivate"] = isPrivate }
+        try await requestOK("PUT", "/meetings/\(meetingId)/topics/\(id)", body: body)
         updateTopicInState(meetingId: meetingId, id: id) { t in
             t.title = title; t.description = description; t.done = done
             t.result = result; t.resultDate = resultDate
             t.isTodo = isTodo; t.snoozedUntil = snoozedUntil
+            if let dueDate { t.dueDate = dueDate }
+            if let isPrivate { t.isPrivate = isPrivate }
         }
     }
 
-    func deleteTopic(meetingId: String, id: String) async throws {
+    func deleteTopic(meetingId: String, id: String, scope: LinkScope = .here) async throws {
         let target = try localTarget(refType: "topic", id: id)
         if let offline = target.local {
             try discardLocalEntity(offline, entityId: id)
@@ -922,33 +971,75 @@ final class AppState: ObservableObject {
             return
         }
         let id = target.id
-        try await requestOK("DELETE", "/meetings/\(meetingId)/topics/\(id)")
-        let fresh: [Meeting] = try await request("GET", "/meetings")
-        meetings = overlaid(meetings: fresh)
+        let path = "/meetings/\(meetingId)/topics/\(id)" + scopeQuery(scope)
+        let result = try await linkMutation(.delete, "DELETE", path, body: nil, as: LinkDeleteResult.self)
         NotificationScheduler.shared.cancel(id: "topic-\(meetingId)-\(id)")
+        if supportsLinking {
+            for mi in meetings.indices { meetings[mi].topics.removeAll { $0.id == id } }
+            await finishScopedDelete(result, scope: scope)
+        } else {
+            // Alter Server: Bestandspfad (Meetings neu laden, Overlay der lokalen Eintraege).
+            let fresh: [Meeting] = try await request("GET", "/meetings")
+            meetings = overlaid(meetings: fresh)
+        }
     }
 
-    func completeTopic(meetingId: String, id: String, result: String, resultDate: String) async throws {
+    /// Gemeinsamer Abschluss von `deleteTopic`/`deleteTodo` nach erfolgreichem DELETE: `everywhere` bzw.
+    /// vollstaendig geloeschtes Item -> Neuladen; sonst `remaining.linkInfo` auf die uebrige Ablage anwenden.
+    /// Ladefehler nach erfolgreichem Loeschen werden nicht geworfen (konsistent zu Verlinken/Erledigen).
+    private func finishScopedDelete(_ result: LinkDeleteResult?, scope: LinkScope) async {
+        guard supportsLinking else { return }
+        if scope == .everywhere || result?.itemDeleted == true {
+            await reloadAfterLinkChange()
+            return
+        }
+        if let r = result?.remaining, let li = r.linkInfo {
+            patchLinkInfo(li, ref: ItemRef(refType: r.refType, refId: r.refId))
+        }
+        resyncSnoozeNotifications()
+    }
+
+    func completeTopic(meetingId: String, id: String, result: String, resultDate: String,
+                       scope: LinkScope = .here) async throws {
         // Sichtbarer Fortschritt (Arbeitspaket M5): utcOffsetMinutes additiv im
         // Body, `momentum`-Feld additiv in der Antwort (siehe Architektur-Vertrag
         // M1/M2 - server.js bettet es nur ein, wenn `done` sich tatsächlich
-        // ändert). `CompleteMutationResponse` deckt beide möglichen Formen ab.
-        let response: CompleteMutationResponse = try await request("PUT", "/meetings/\(meetingId)/topics/\(id)", body: [
+        // ändert); `linkInfo` additiv (Verlinkungskonzept). `CompleteMutationResponse` deckt alle Formen ab.
+        // Ein undecodierbarer 2xx-Body gilt bewusst als Erfolg ohne Zusatzdaten (die Aktion lief auf dem
+        // Server; es fehlen nur linkInfo/Momentum).
+        var body: [String: Any] = [
             "done": true, "result": result, "resultDate": resultDate,
             "utcOffsetMinutes": utcOffsetMinutes,
-        ])
+        ]
+        addScope(scope, to: &body)
+        let response = try await linkMutation(.complete, "PUT", "/meetings/\(meetingId)/topics/\(id)", body: body,
+                                              as: CompleteMutationResponse.self)
         updateTopicInState(meetingId: meetingId, id: id) { t in
             t.done = true; t.result = result; t.resultDate = resultDate
+            if let li = response?.linkInfo { t.linkInfo = li }
         }
-        presentMomentumToasts(response.momentum)
+        await finishScopedMutation(scope, linkInfo: response?.linkInfo, ref: ItemRef(refType: .topic, refId: id))
+        presentMomentumToasts(response?.momentum)
     }
 
-    func reopenTopic(meetingId: String, id: String) async throws {
-        try await requestOK("PUT", "/meetings/\(meetingId)/topics/\(id)", body: ["done": false])
-        updateTopicInState(meetingId: meetingId, id: id) { $0.done = false }
+    func reopenTopic(meetingId: String, id: String, scope: LinkScope = .here) async throws {
+        var body: [String: Any] = ["done": false]
+        addScope(scope, to: &body)
+        let response = try await linkMutation(.reopen, "PUT", "/meetings/\(meetingId)/topics/\(id)", body: body,
+                                              as: CompleteMutationResponse.self)
+        updateTopicInState(meetingId: meetingId, id: id) {
+            $0.done = false
+            if let li = response?.linkInfo { $0.linkInfo = li }
+        }
+        await finishScopedMutation(scope, linkInfo: response?.linkInfo, ref: ItemRef(refType: .topic, refId: id))
     }
 
-    func shareTopic(meetingId: String, id: String, targetMeetingId: String) async throws {
+    func shareTopic(meetingId: String, id: String, targetMeetingId: String, confirmPrivate: Bool = false) async throws {
+        if supportsLinking {
+            _ = try await linkItem(ItemRef(refType: .topic, refId: id), mode: .linked,
+                                   target: .meeting(targetMeetingId), confirmPrivate: confirmPrivate)
+            return
+        }
         try await requestOK("POST", "/meetings/\(meetingId)/topics/\(id)/share",
                             body: ["targetMeetingId": targetMeetingId])
         let fresh: [Meeting] = try await request("GET", "/meetings")
@@ -959,13 +1050,15 @@ final class AppState: ObservableObject {
         var body: [String: Any] = [:]
         if let t = targetMeetingId { body["targetMeetingId"] = t }
         try await requestOK("POST", "/meetings/\(meetingId)/topics/\(id)/move", body: body)
-        async let m: [Meeting]  = request("GET", "/meetings")
-        async let t: [TodoItem] = request("GET", "/todos")
-        let merged = OfflineOverlay.merge(serverTodos: try await t, serverMeetings: try await m, changes: offlineChanges)
-        meetings = merged.meetings; todos = merged.todos
+        try await reloadMeetingsAndTodos()
     }
 
     func toggleTopicTodo(meetingId: String, id: String) async throws {
+        if supportsLinking {
+            // Neue Server: isTodo ist deprecated; "Zu ToDos" = verknuepft in Meine ToDos ablegen.
+            _ = try await linkItem(ItemRef(refType: .topic, refId: id), mode: .linked, target: .todos, confirmPrivate: true)
+            return
+        }
         guard let t = getTopic(meetingId: meetingId, id: id) else { return }
         try await requestOK("PUT", "/meetings/\(meetingId)/topics/\(id)", body: ["isTodo": !t.isTodo])
         updateTopicInState(meetingId: meetingId, id: id) { $0.isTodo = !$0.isTodo }
@@ -1045,25 +1138,35 @@ final class AppState: ObservableObject {
         try await request("PUT", "/todos/\(id)/themes", body: ["themeIds": themeIds])
     }
 
-    func completeTodo(id: String, result: String, resultDate: String) async throws {
+    func completeTodo(id: String, result: String, resultDate: String, scope: LinkScope = .here) async throws {
         // Sichtbarer Fortschritt (Arbeitspaket M5): siehe Kommentar bei
         // completeTopic (identisches Muster).
-        let response: CompleteMutationResponse = try await request("PUT", "/todos/\(id)", body: [
+        var body: [String: Any] = [
             "done": true, "result": result, "resultDate": resultDate,
             "utcOffsetMinutes": utcOffsetMinutes,
-        ])
+        ]
+        addScope(scope, to: &body)
+        let response = try await linkMutation(.complete, "PUT", "/todos/\(id)", body: body, as: CompleteMutationResponse.self)
         if let i = todos.firstIndex(where: { $0.id == id }) {
             todos[i].done = true; todos[i].result = result; todos[i].resultDate = resultDate
+            if let li = response?.linkInfo { todos[i].linkInfo = li }
         }
-        presentMomentumToasts(response.momentum)
+        await finishScopedMutation(scope, linkInfo: response?.linkInfo, ref: ItemRef(refType: .todo, refId: id))
+        presentMomentumToasts(response?.momentum)
     }
 
-    func reopenTodo(id: String) async throws {
-        try await requestOK("PUT", "/todos/\(id)", body: ["done": false])
-        if let i = todos.firstIndex(where: { $0.id == id }) { todos[i].done = false }
+    func reopenTodo(id: String, scope: LinkScope = .here) async throws {
+        var body: [String: Any] = ["done": false]
+        addScope(scope, to: &body)
+        let response = try await linkMutation(.reopen, "PUT", "/todos/\(id)", body: body, as: CompleteMutationResponse.self)
+        if let i = todos.firstIndex(where: { $0.id == id }) {
+            todos[i].done = false
+            if let li = response?.linkInfo { todos[i].linkInfo = li }
+        }
+        await finishScopedMutation(scope, linkInfo: response?.linkInfo, ref: ItemRef(refType: .todo, refId: id))
     }
 
-    func deleteTodo(id: String) async throws {
+    func deleteTodo(id: String, scope: LinkScope = .here) async throws {
         let target = try localTarget(refType: "todo", id: id)
         if let offline = target.local {
             try discardLocalEntity(offline, entityId: id)
@@ -1071,17 +1174,178 @@ final class AppState: ObservableObject {
             return
         }
         let id = target.id
-        try await requestOK("DELETE", "/todos/\(id)")
+        let result = try await linkMutation(.delete, "DELETE", "/todos/\(id)" + scopeQuery(scope), body: nil,
+                                            as: LinkDeleteResult.self)
         todos.removeAll { $0.id == id }
         NotificationScheduler.shared.cancel(id: "todo-\(id)")
+        await finishScopedDelete(result, scope: scope)
     }
 
-    func moveTodo(id: String, targetMeetingId: String) async throws {
-        try await requestOK("POST", "/todos/\(id)/move", body: ["targetMeetingId": targetMeetingId])
+    // MARK: - Verlinkungskonzept (Paket I2)
+
+    /// POST /api/items/:refType/:refId/placements (Schnittstelle 2). Laedt danach Meetings + Todos neu.
+    /// Fehler: `LinkAPIError` (bekannte Codes), `OfflineError` (offline / lokale ID), sonst `APIError`.
+    @discardableResult
+    func linkItem(_ ref: ItemRef, mode: LinkMode, target: LinkTarget, confirmPrivate: Bool) async throws -> LinkPlacementResult {
+        try guardLinkAction(.link, ids: [ref.refId] + [target.meetingId].compactMap { $0 })
+        guard OfflineIds.isSafeServerId(ref.refId) else { throw LinkAPIError(code: .notFound, action: .link, status: 404) }
+        if case .meeting(let mid) = target, !OfflineIds.isSafeServerId(mid) {
+            throw LinkAPIError(code: .targetNotFound, action: .link, status: 404, targetName: nil)
+        }
+        let body: [String: Any] = ["mode": mode.rawValue, "target": target.requestBody,
+                                   "confirmPrivate": confirmPrivate, "clientToken": UUID().uuidString]
+        var name: String?
+        if case .meeting(let mid) = target { name = meetings.first { $0.id == mid }?.title }
+        let result = try await linkMutation(.link, "POST", "/items/\(ref.refType.rawValue)/\(ref.refId)/placements",
+                                            body: body, as: LinkPlacementResult.self, targetName: name)
+        guard let result else { throw LinkAPIError(code: .unknown, action: .link) }
+        await reloadAfterLinkChange()
+        return result
+    }
+
+    /// POST /api/items/:refType/:refId/unlink (Schnittstelle 5). Laedt danach Meetings + Todos neu.
+    func unlinkItem(_ ref: ItemRef) async throws {
+        try guardLinkAction(.unlink, ids: [ref.refId])
+        guard OfflineIds.isSafeServerId(ref.refId) else { throw LinkAPIError(code: .notFound, action: .unlink, status: 404) }
+        _ = try await linkMutation(.unlink, "POST", "/items/\(ref.refType.rawValue)/\(ref.refId)/unlink", body: nil,
+                                   as: LinkIgnoredResponse.self)
+        await reloadAfterLinkChange()
+    }
+
+    private struct LinkErrorBody: Decodable { let code: String? }
+    private struct LinkIgnoredResponse: Decodable { init(from decoder: Decoder) throws {} }
+
+    /// scope nur an Server senden, die ihn kennen (alter Server: Verhalten wie bisher, kein Parameter).
+    private func addScope(_ scope: LinkScope, to body: inout [String: Any]) {
+        if supportsLinking { body["scope"] = scope.rawValue }
+    }
+
+    private func scopeQuery(_ scope: LinkScope) -> String {
+        supportsLinking ? "?scope=\(scope.rawValue)" : ""
+    }
+
+    /// Offline bzw. lokale ID: dieselben Fehler wie bestehende Server-Aktionen (Texte aus OfflineGating/OfflineError).
+    private func guardLinkAction(_ action: LinkAction, ids: [String]) throws {
+        if ids.contains(where: OfflineIds.isLocal) { throw OfflineError.pendingNotSynced }
+        if OfflineGating.onlineOnlyReason(isOffline: offlineStatus?.isOffline == true) != nil {
+            throw OfflineError.notAvailableOffline
+        }
+        guard supportsLinking else { throw LinkAPIError(code: .unknown, action: action) }
+    }
+
+    /// Request mit Verlinkungs-Fehlerabbildung: bekannte `code`s (und 429) -> `LinkAPIError`, sonst wie `request`.
+    /// 2xx-Antworten, die nicht decodierbar sind, liefern `nil` (der Server hat die Aktion ausgefuehrt).
+    private func linkMutation<T: Decodable>(_ action: LinkAction, _ method: String, _ path: String,
+                                            body: [String: Any]?, as type: T.Type,
+                                            targetName: String? = nil) async throws -> T? {
+        let (data, http) = try await performRequest(method, path, body: body)
+        if http.statusCode >= 400 {
+            let code = (try? decoder.decode(LinkErrorBody.self, from: data))?.code
+            let err = LinkAPIError(status: http.statusCode, serverCode: code, action: action, targetName: targetName)
+            if err.code != .unknown {
+                if err.shouldReload { await reloadAfterLinkChange() }
+                throw err
+            }
+            throw mapGenericError(data: data, status: http.statusCode)
+        }
+        return try? decoder.decode(T.self, from: data)
+    }
+
+    /// `everywhere`: Meetings + Todos neu laden (andere Ablagen aendern sich); `here`: andere Ablagen
+    /// desselben Items lokal mit dem neuen `linkInfo` abgleichen.
+    private func finishScopedMutation(_ scope: LinkScope, linkInfo: LinkInfo?, ref: ItemRef) async {
+        if supportsLinking && scope == .everywhere {
+            await reloadAfterLinkChange()
+        } else if let linkInfo {
+            patchLinkInfo(linkInfo, ref: ref)
+        }
+    }
+
+    /// Laedt Meetings + Todos neu (2 Requests, mit Overlay der lokalen Eintraege), storniert
+    /// Benachrichtigungen verschwundener Ablagen und plant Erinnerungen dedupliziert neu. Gemeinsamer Kern
+    /// fuer Verlinken/Loesen/Scope-Aktionen sowie Verschieben/Loeschen; wirft bei Ladefehlern.
+    func reloadMeetingsAndTodos() async throws {
+        let before = notificationIdsInState()
         async let m: [Meeting]  = request("GET", "/meetings")
         async let t: [TodoItem] = request("GET", "/todos")
-        let merged = OfflineOverlay.merge(serverTodos: try await t, serverMeetings: try await m, changes: offlineChanges)
+        let freshMeetings = try await m, freshTodos = try await t
+        let merged = OfflineOverlay.merge(serverTodos: freshTodos, serverMeetings: freshMeetings, changes: offlineChanges)
         meetings = merged.meetings; todos = merged.todos
+        let after = notificationIdsInState()
+        for id in before.subtracting(after) { NotificationScheduler.shared.cancel(id: id) }
+        resyncSnoozeNotifications()
+    }
+
+    /// Nach einer bereits erfolgreichen Server-Aktion: Neuladen, Fehler werden verschluckt.
+    private func reloadAfterLinkChange() async {
+        try? await reloadMeetingsAndTodos()
+    }
+
+    private func notificationIdsInState() -> Set<String> {
+        var ids = Set(todos.map { "todo-\($0.id)" })
+        for m in meetings { for t in m.topics { ids.insert("topic-\(m.id)-\(t.id)") } }
+        return ids
+    }
+
+    /// Uebernimmt das `linkInfo` einer Ablage und gleicht alle anderen Ablagen desselben Items ab
+    /// (gleiche Placements, `isCurrent` verschoben, Reihenfolge nach `LinkLogic.sortedPlacements`).
+    func patchLinkInfo(_ info: LinkInfo, ref: ItemRef) {
+        applyLinkInfo(info, to: ref)
+        guard let itemId = LinkLogic.normalize(info).id else { return }
+        for i in todos.indices where todos[i].linkInfo?.id == itemId && !(ref.refType == .todo && todos[i].id == ref.refId) {
+            todos[i].linkInfo = Self.relinked(info, currentType: .todo, currentId: todos[i].id)
+        }
+        for mi in meetings.indices {
+            for ti in meetings[mi].topics.indices {
+                let t = meetings[mi].topics[ti]
+                guard t.linkInfo?.id == itemId, !(ref.refType == .topic && t.id == ref.refId) else { continue }
+                meetings[mi].topics[ti].linkInfo = Self.relinked(info, currentType: .topic, currentId: t.id)
+            }
+        }
+    }
+
+    private func applyLinkInfo(_ info: LinkInfo, to ref: ItemRef) {
+        switch ref.refType {
+        case .todo:
+            if let i = todos.firstIndex(where: { $0.id == ref.refId }) { todos[i].linkInfo = info }
+        case .topic:
+            for mi in meetings.indices {
+                if let ti = meetings[mi].topics.firstIndex(where: { $0.id == ref.refId }) { meetings[mi].topics[ti].linkInfo = info }
+            }
+        }
+    }
+
+    static func relinked(_ info: LinkInfo, currentType: LinkRefType, currentId: String) -> LinkInfo {
+        var out = info
+        out.placements = LinkLogic.sortedPlacements(info.placements.map { p in
+            var q = p
+            q.isCurrent = (p.refType == currentType && p.refId == currentId)
+            return q
+        })
+        return out
+    }
+
+    /// GET /sync/capabilities -> `linking`. Transportfehler (offline) lassen den bisherigen Wert unveraendert,
+    /// 404 (alter Server) setzt false. Wird bei jedem Refresh erneuert.
+    func refreshLinkingCapability() async {
+        guard currentUser != nil, !(offlineStatus?.isOffline ?? false) else { return }
+        guard let (data, http) = try? await performRequest("GET", "/sync/capabilities", timeout: 15) else { return }
+        if http.statusCode == 404 { supportsLinking = false; persistLinkingCapability(); return }
+        guard http.statusCode == 200,
+              let obj = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] else { return }
+        supportsLinking = OfflineSyncAPI.linkingSupport(in: obj)
+        persistLinkingCapability()
+    }
+
+    /// Verschiebt ein ToDo in ein Meeting. Ein privates ToDo wird dort sichtbar: der Server verlangt
+    /// dann `confirmPrivate == true` (sonst 409 PRIVATE_CONFIRM_REQUIRED -> `LinkAPIError`, der Aufrufer
+    /// zeigt den Privat-Hinweis erneut). Bekannte Codes (ALREADY_PLACED, ...) kommen als `LinkAPIError`.
+    func moveTodo(id: String, targetMeetingId: String, confirmPrivate: Bool = false) async throws {
+        _ = try await linkMutation(.link, "POST", "/todos/\(id)/move",
+                                   body: ["targetMeetingId": targetMeetingId, "confirmPrivate": confirmPrivate],
+                                   as: LinkIgnoredResponse.self,
+                                   targetName: meetings.first { $0.id == targetMeetingId }?.title)
+        try await reloadMeetingsAndTodos()
     }
 
     func snoozeTodo(id: String, until: String?) async throws {
@@ -2068,13 +2332,10 @@ final class AppState: ObservableObject {
         case .todo(let t):
             // Einreihen/Bearbeiten plant das Formular (unter der lokalen ID); hier lokal -> Server-ID umziehen.
             NotificationScheduler.shared.cancel(id: "todo-\(localId)")
-            NotificationScheduler.shared.reschedule(id: "todo-\(t.id)", title: t.title,
-                                                    fireAt: Self.snoozeFireDate(t.snoozedUntil), isPrivate: t.isPrivate,
-                                                    notificationTitle: "ThreadStack — Erinnerung")
+            rescheduleReminder(todo: t)
         case .topic(let meetingId, let t):
             NotificationScheduler.shared.cancel(id: "topic-\(meetingId)-\(localId)")
-            NotificationScheduler.shared.reschedule(id: "topic-\(meetingId)-\(t.id)", title: t.title,
-                                                    fireAt: Self.snoozeFireDate(t.snoozedUntil))
+            rescheduleReminder(topic: t, meetingId: meetingId)
         case .progressEntry(let e):
             if let store = progressStore, store.state(refType: e.refType, refId: e.refId) != .idle {
                 Task { await store.load(refType: e.refType, refId: e.refId) }
@@ -2102,6 +2363,7 @@ final class AppState: ObservableObject {
     func refreshAll(showSpinner: Bool = true) async {
         guard currentUser != nil, !isLocked else { return }
         if showSpinner { isRefreshing = true }
+        await refreshLinkingCapability()
         if let offline {
             await offline.refresh(showSpinner ? .manual : .auto)
             if showSpinner, let status = offlineStatus, status.isOffline {
@@ -2117,20 +2379,84 @@ final class AppState: ObservableObject {
         if showSpinner { isRefreshing = false }
     }
 
-    /// Plant lokale Notifications für alle zeitbasiert schlafenden Todos/Themen
+    /// Plant lokale Notifications für alle zeitbasiert schlafenden bzw. mit Uhrzeit faelligen Todos/Themen
     /// erneut ein — idempotent dank fester Identifier, sichert Re-Sync nach
     /// Neuinstallation, anderem Gerät oder verpassten Terminen bei App-Start.
-    private func resyncSnoozeNotifications() {
+    /// Verlinkungskonzept (Story 13): je Item (Dedupe-Schluessel `LinkLogic.notificationKey`) nur EINE
+    /// Erinnerung, auch wenn das Item an mehreren Orten liegt; Duplikate werden storniert.
+    func resyncSnoozeNotifications() {
+        NotificationScheduler.shared.apply(NotificationScheduler.plan(allReminderCandidates()))
+    }
+
+    private func allReminderCandidates() -> [NotificationCandidate] {
+        var candidates: [NotificationCandidate] = []
         for t in todos {
-            guard let d = Self.snoozeFireDate(t.snoozedUntil) else { continue }
-            NotificationScheduler.shared.reschedule(id: "todo-\(t.id)", title: t.title, fireAt: d, isPrivate: t.isPrivate)
+            if let c = Self.reminderCandidate(todo: t) { candidates.append(c) }
         }
         for m in meetings {
             for t in m.topics {
-                guard let d = Self.snoozeFireDate(t.snoozedUntil) else { continue }
-                NotificationScheduler.shared.reschedule(id: "topic-\(m.id)-\(t.id)", title: t.title, fireAt: d)
+                if let c = Self.reminderCandidate(topic: t, meetingId: m.id) { candidates.append(c) }
             }
         }
+        return candidates
+    }
+
+    /// EINZIGE Stelle zum (Neu-)Planen der Erinnerung EINES Eintrags (Formulare, Offline-Quittung):
+    /// Kandidat bauen und planen bzw. stornieren. Bei verknuepften Items laeuft die Planung ueber den
+    /// Dedupe (`NotificationScheduler.plan`, Schluessel `LinkLogic.notificationKey`), damit je Item nur
+    /// EINE Erinnerung bleibt - der uebergebene Eintrag hat dabei Vorrang vor dem Bestand.
+    func rescheduleReminder(todo t: TodoItem) {
+        rescheduleReminder(own: Self.reminderCandidate(todo: t), notificationId: "todo-\(t.id)",
+                           linkInfo: t.linkInfo)
+    }
+
+    func rescheduleReminder(topic t: Topic, meetingId: String) {
+        rescheduleReminder(own: Self.reminderCandidate(topic: t, meetingId: meetingId),
+                           notificationId: "topic-\(meetingId)-\(t.id)", linkInfo: t.linkInfo)
+    }
+
+    private func rescheduleReminder(own: NotificationCandidate?, notificationId: String, linkInfo: LinkInfo?) {
+        guard LinkLogic.normalize(linkInfo).linked else {
+            if let own { NotificationScheduler.shared.schedule(own) }
+            else { NotificationScheduler.shared.cancel(id: notificationId) }
+            return
+        }
+        if own == nil { NotificationScheduler.shared.cancel(id: notificationId) }
+        let others = allReminderCandidates().filter { $0.notificationId != notificationId }
+        NotificationScheduler.shared.apply(NotificationScheduler.plan((own.map { [$0] } ?? []) + others))
+    }
+
+    /// Zeitpunkt + Ueberschrift der naechsten Erinnerung eines Eintrags.
+    struct ReminderFire: Equatable {
+        let date: Date
+        let title: String
+    }
+
+    /// Naechster Erinnerungszeitpunkt: zeitbasiertes "Schlafen bis" (Wecker), sonst eine
+    /// Faelligkeit MIT Uhrzeit in der Zukunft (Erinnerung; nur fuer offene Eintraege).
+    static func reminderFire(snoozedUntil: String?, dueDate: String?, done: Bool) -> ReminderFire? {
+        if let d = snoozeFireDate(snoozedUntil) { return ReminderFire(date: d, title: NotificationScheduler.wakeTitle) }
+        if !done, let d = snoozeFireDate(dueDate) { return ReminderFire(date: d, title: NotificationScheduler.reminderTitle) }
+        return nil
+    }
+
+    /// EINZIGE Stelle, die aus einem Todo eine Erinnerung baut (Resync, Offline-Quittung, Formulare).
+    /// Notification-ID `todo-<id>`; `nil` = keine Erinnerung (dann ggf. stornieren).
+    static func reminderCandidate(todo t: TodoItem) -> NotificationCandidate? {
+        guard let f = reminderFire(snoozedUntil: t.snoozedUntil, dueDate: t.dueDate, done: t.done) else { return nil }
+        return NotificationCandidate(
+            notificationId: "todo-\(t.id)",
+            key: LinkLogic.notificationKey(linkInfo: t.linkInfo, refType: .todo, refId: t.id),
+            title: t.title, isPrivate: t.isPrivate, fireAt: f.date, isTopic: false, notificationTitle: f.title)
+    }
+
+    /// Wie `reminderCandidate(todo:)` fuer ein Thema; Notification-ID `topic-<meetingId>-<id>`.
+    static func reminderCandidate(topic t: Topic, meetingId: String) -> NotificationCandidate? {
+        guard let f = reminderFire(snoozedUntil: t.snoozedUntil, dueDate: t.dueDate, done: t.done) else { return nil }
+        return NotificationCandidate(
+            notificationId: "topic-\(meetingId)-\(t.id)",
+            key: LinkLogic.notificationKey(linkInfo: t.linkInfo, refType: .topic, refId: t.id),
+            title: t.title, isPrivate: t.isPrivate, fireAt: f.date, isTopic: true, notificationTitle: f.title)
     }
 
     /// Zeitbasierte Schlafen-bis-Angabe (mit Uhrzeit) in der Zukunft, sonst `nil`.

@@ -38,6 +38,9 @@ struct Meeting: Identifiable, Codable, Equatable {
 
 // MARK: - Topic
 
+// ACHTUNG: Das Decoding von Topic ist handgeschrieben (Extension unten). Neue Felder
+// muessen in CodingKeys UND in init(from:) ergaenzt werden, sonst gehen sie beim
+// Decodieren stillschweigend verloren (Encoding bleibt synthetisiert).
 struct Topic: Identifiable, Codable, Equatable {
     let id: String
     var meetingId: String?
@@ -70,16 +73,54 @@ struct Topic: Identifiable, Codable, Equatable {
     var resultDateParsed: Date? { parseFlexDate(resultDate) }
 
     // Arbeitspaket A3: additiv, vom Server optional in GET /api/meetings eingebettet
-    // (siehe ProgressModels.swift). Synthesized Codable dekodiert ein optionales
-    // Feld automatisch per decodeIfPresent — fehlt es im JSON (altes Server-Verhalten
-    // bzw. andere Endpoints), bleibt progress einfach nil statt eines Decode-Fehlers.
+    // (siehe ProgressModels.swift). Fehlt das Feld (altes Server-Verhalten bzw. andere
+    // Endpoints), dekodiert `init(from:)` unten per decodeIfPresent zu nil.
     var progress: ProgressSummary?
 
     // Redesign Todo/Task-Übersicht (Arbeitspaket A1): additiv, vom Server optional
     // eingebettet (siehe SummaryModels.swift, Schnittstelle 12). Ältere Server liefern
-    // dieses Feld nicht — synthesized Codable dekodiert es per decodeIfPresent, bleibt
-    // dann einfach nil statt eines Decode-Fehlers.
+    // dieses Feld nicht — `init(from:)` unten dekodiert es per decodeIfPresent zu nil.
     var aiSummary: AISummaryPair?
+
+    // Verlinkungskonzept (Paket I1, Schnittstelle 1): additiv. Fälligkeit und Privat-Flag
+    // liegen jetzt auch an Themen; `linkInfo` beschreibt alle Ablageorte des Items.
+    // Alte Server / Offline-Snapshots ohne diese Felder: dueDate/linkInfo = nil,
+    // isPrivate = false (siehe `init(from:)` unten).
+    // Legacy: `groupId` = linkInfo.linked ? linkInfo.id : nil, `isTodo` = immer false;
+    // beide bleiben nur decodierbar und werden von neuer UI nicht mehr verwendet.
+    var dueDate: String?
+    var isPrivate: Bool = false
+    var linkInfo: LinkInfo?
+}
+
+extension Topic {
+    enum CodingKeys: String, CodingKey {
+        case id, meetingId, title, description, done, result, resultDate, groupId, isTodo
+        case snoozedUntil, sortOrder, createdAt, progress, aiSummary, dueDate, isPrivate, linkInfo
+    }
+
+    /// Tolerantes Decoding: `isTodo` und `isPrivate` dürfen fehlen (altes Server-Verhalten,
+    /// ältere Offline-Snapshots), neue Felder sind optional.
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        id = try c.decode(String.self, forKey: .id)
+        meetingId = try c.decodeIfPresent(String.self, forKey: .meetingId)
+        title = try c.decode(String.self, forKey: .title)
+        description = try c.decode(String.self, forKey: .description)
+        done = try c.decode(Bool.self, forKey: .done)
+        result = try c.decode(String.self, forKey: .result)
+        resultDate = try c.decode(String.self, forKey: .resultDate)
+        groupId = try c.decodeIfPresent(String.self, forKey: .groupId)
+        isTodo = try c.decodeIfPresent(Bool.self, forKey: .isTodo) ?? false
+        snoozedUntil = try c.decodeIfPresent(String.self, forKey: .snoozedUntil)
+        sortOrder = try c.decodeIfPresent(Int.self, forKey: .sortOrder)
+        createdAt = try c.decode(String.self, forKey: .createdAt)
+        progress = try c.decodeIfPresent(ProgressSummary.self, forKey: .progress)
+        aiSummary = try c.decodeIfPresent(AISummaryPair.self, forKey: .aiSummary)
+        dueDate = try c.decodeIfPresent(String.self, forKey: .dueDate)
+        isPrivate = try c.decodeIfPresent(Bool.self, forKey: .isPrivate) ?? false
+        linkInfo = try c.decodeIfPresent(LinkInfo.self, forKey: .linkInfo)
+    }
 }
 
 // MARK: - TodoItem
@@ -121,20 +162,11 @@ struct TodoItem: Identifiable, Codable, Equatable {
         return "9999-12-31"
     }
 
-    var dueDateFormatted: String? {
-        guard let d = dueDate, !d.isEmpty else { return nil }
-        return formatDateOnly(String(d.prefix(10)))
-    }
+    /// Delegiert an die freie Funktion (gleiche Regel fuer Todos und Themen).
+    var dueDateFormatted: String? { ThreadStack.dueDateFormatted(dueDate) }
 
     /// nil = kein Datum, true = überfällig, false = fällig oder zukünftig
-    var dueStatus: DueStatus {
-        guard let d = dueDate, !d.isEmpty else { return .none }
-        let due = String(d.prefix(10))
-        let today = todayString()
-        if due < today { return .overdue }
-        if due == today { return .today }
-        return .future
-    }
+    var dueStatus: DueStatus { ThreadStack.dueStatus(for: dueDate) }
 
     // Arbeitspaket A3: additiv, vom Server optional in GET /api/todos eingebettet
     // (siehe ProgressModels.swift). Synthesized Codable dekodiert ein optionales
@@ -147,9 +179,28 @@ struct TodoItem: Identifiable, Codable, Equatable {
     // dieses Feld nicht — synthesized Codable dekodiert es per decodeIfPresent, bleibt
     // dann einfach nil statt eines Decode-Fehlers.
     var aiSummary: AISummaryPair?
+
+    // Verlinkungskonzept (Paket I1, Schnittstelle 1): additiv, optional. Fehlt das Feld
+    // (alter Server, Offline-Snapshot), dekodiert synthesized Codable es als nil.
+    var linkInfo: LinkInfo?
 }
 
 enum DueStatus { case none, overdue, today, future }
+
+/// Faelligkeit relativ zu "heute" (`yyyy-MM-dd`-Praefix); fuer Todos UND Themen.
+func dueStatus(for dueDate: String?, today: String = String(todayString())) -> DueStatus {
+    guard let d = dueDate, !d.isEmpty else { return .none }
+    let due = String(d.prefix(10))
+    if due < today { return .overdue }
+    if due == today { return .today }
+    return .future
+}
+
+/// Lesbares Datum der Faelligkeit, `nil` ohne Faelligkeit.
+func dueDateFormatted(_ dueDate: String?) -> String? {
+    guard let d = dueDate, !d.isEmpty else { return nil }
+    return formatDateOnly(String(d.prefix(10)))
+}
 
 // MARK: - Theme
 

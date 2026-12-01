@@ -30,7 +30,7 @@ const APP_JS_PATH     = path.resolve(__dirname, '..', 'public', 'app.js');
 // widerspraeche. Daher wird der externe Tag vor dem Parsen durch ein
 // inline <script> mit dem Dateiinhalt ersetzt - Ausfuehrung/Verhalten
 // bleibt damit identisch zum vormaligen Inline-Skript.
-const INDEX_HTML = fs.readFileSync(INDEX_HTML_PATH, 'utf8')
+const INDEX_HTML = require('./web_html_helper').withLinks(fs.readFileSync(INDEX_HTML_PATH, 'utf8'))
   .replace('<script defer src="/assets/app.js"></script>',
     () => `<script>${fs.readFileSync(APP_JS_PATH, 'utf8')}</script>`);
 
@@ -79,7 +79,7 @@ test('index.html laedt fehlerfrei und exponiert die W2-Funktionen', async () => 
   await tick();
   assert.deepEqual(jsdomErrors, []);
   for (const fn of [
-    'renderPersonalTodoCard', 'renderMeetingTopicTodo', 'renderTodosView',
+    'renderPersonalTodoCard', 'renderTodosView',
     'openTodoModal', 'closeTodoModal', 'saveTodoModal',
     'enterTodoDescEditMode', 'updateTodoDescReadView',
     'updateTodoMoreDetailsSummary', 'collectTodoFormData', 'hasUnsavedTodoChanges',
@@ -332,7 +332,7 @@ test('renderTopicCard: offene Themen-Karte zeigt den "Zwischenstand erfassen"-Sc
   const { window } = loadApp();
   await tick();
   const openTopic = { id: 'top1', title: 'Offenes Thema', description: '', done: false };
-  const html = window.renderTopicCard('m1', openTopic, {}, {}, false);
+  const html = window.renderTopicCard('m1', openTopic, {}, false);
   assert.match(html, /toggleTodoCardComposer\('topic','top1'\)/);
   assert.match(html, /aria-label="Zwischenstand erfassen"/);
   assert.match(html, /todo-card-composer-topic-top1/);
@@ -342,12 +342,12 @@ test('renderTopicCard: erledigte/archivierte (readOnly) Themen-Karten zeigen kei
   const { window } = loadApp();
   await tick();
   const doneTopic = { id: 'top2', title: 'Erledigt', description: '', done: true, result: '' };
-  const doneHtml = window.renderTopicCard('m1', doneTopic, {}, {}, false);
+  const doneHtml = window.renderTopicCard('m1', doneTopic, {}, false);
   assert.doesNotMatch(doneHtml, /toggleTodoCardComposer/);
   assert.doesNotMatch(doneHtml, /todo-card-composer-topic-top2/);
 
   const openTopic = { id: 'top3', title: 'Offen aber readOnly', description: '', done: false };
-  const readOnlyHtml = window.renderTopicCard('m1', openTopic, {}, {}, true);
+  const readOnlyHtml = window.renderTopicCard('m1', openTopic, {}, true);
   assert.doesNotMatch(readOnlyHtml, /toggleTodoCardComposer/);
   assert.doesNotMatch(readOnlyHtml, /todo-card-composer-topic-top3/);
 });

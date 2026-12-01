@@ -388,3 +388,19 @@ extension View {
         }
     }
 }
+
+/// EINE Umsetzung fuer Datum-ohne-Uhrzeit (`yyyy-MM-dd`, Gregorianisch, POSIX) in Formularen.
+enum DateOnlyFormat {
+    private static func formatter() -> DateFormatter {
+        let f = DateFormatter()
+        f.locale = Locale(identifier: "en_US_POSIX")
+        f.calendar = Calendar(identifier: .gregorian)
+        f.dateFormat = "yyyy-MM-dd"
+        return f
+    }
+
+    /// Liest die ersten 10 Zeichen als Datum.
+    static func parse(_ s: String) -> Date? { formatter().date(from: String(s.prefix(10))) }
+
+    static func format(_ d: Date) -> String { formatter().string(from: d) }
+}

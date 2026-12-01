@@ -8,6 +8,7 @@ const Database = require('better-sqlite3');
 
 const { runArchiveMigrations } = require('../lib/archive/schema');
 const { archive, isArchived, purgeMeeting } = require('../lib/archive/queries');
+const { runLinksSchemaMigrations } = require('../lib/links/schema');
 const { runProgressMigrations, deleteForRefs, insertEntry } = require('../lib/progress');
 
 function tempDb() {
@@ -24,6 +25,7 @@ function tempDb() {
       id TEXT PRIMARY KEY, meeting_id TEXT NOT NULL REFERENCES meetings(id) ON DELETE CASCADE,
       title TEXT NOT NULL, done INTEGER NOT NULL DEFAULT 0, group_id TEXT, created_at TEXT NOT NULL
     );
+    CREATE TABLE todos (id TEXT PRIMARY KEY, user_id TEXT NOT NULL, title TEXT, done INTEGER NOT NULL DEFAULT 0, created_at TEXT);
     CREATE TABLE themes (id TEXT PRIMARY KEY, user_id TEXT NOT NULL, title TEXT NOT NULL, created_at TEXT NOT NULL);
     CREATE TABLE theme_links (
       id TEXT PRIMARY KEY, theme_id TEXT NOT NULL REFERENCES themes(id) ON DELETE CASCADE,
@@ -161,34 +163,55 @@ test('purgeMeeting: wirft, wenn progress.deleteForRefs fehlt', (t) => {
   assert.throws(() => purgeMeeting(db, {}, 'u1', meetingId), TypeError);
 });
 
-// ── Geteilte Themen (group_id / theme_links) ─────────────────
+// ── Verknuepfte Items (Verlinkungskonzept, ersetzt group_id-Kopien) ──
 
-test('purgeMeeting: geteilte Themen anderer, nicht-archivierter Meetings bleiben unangetastet', (t) => {
+test('purgeMeeting: verknuepftes Item bleibt an den anderen Ablagen vollstaendig erhalten', (t) => {
   const { db, dir } = tempDb();
   t.after(() => cleanup(dir));
+  runLinksSchemaMigrations(db);
 
   db.prepare("INSERT INTO meetings(id,user_id,title,created_at) VALUES ('m1','u1','M1',datetime('now'))").run();
   db.prepare("INSERT INTO meetings(id,user_id,title,created_at) VALUES ('m2','u1','M2',datetime('now'))").run();
 
-  // Zwei Topic-Kopien mit gemeinsamer group_id (geteiltes Thema), je eine pro Meeting.
-  db.prepare("INSERT INTO topics(id,meeting_id,title,group_id,created_at) VALUES ('t1-m1','m1','Geteiltes Thema','shared-group',datetime('now'))").run();
-  db.prepare("INSERT INTO topics(id,meeting_id,title,group_id,created_at) VALUES ('t1-m2','m2','Geteiltes Thema','shared-group',datetime('now'))").run();
+  // Verknuepftes Item i1: Anker t1-m2 (aktives Meeting, I5), Ablage t1-m1 im zu loeschenden Meeting.
+  db.prepare("INSERT INTO items VALUES ('i1','u1','topic','t1-m2',datetime('now'),datetime('now'))").run();
+  db.prepare("INSERT INTO topics(id,meeting_id,title,item_id,created_at) VALUES ('t1-m1','m1','Geteiltes Thema','i1',datetime('now'))").run();
+  db.prepare("INSERT INTO topics(id,meeting_id,title,item_id,created_at) VALUES ('t1-m2','m2','Geteiltes Thema','i1',datetime('now'))").run();
 
   db.prepare("INSERT INTO themes(id,user_id,title,created_at) VALUES ('th1','u1','Thema',datetime('now'))").run();
-  db.prepare("INSERT INTO theme_links(id,theme_id,ref_type,ref_id,created_at) VALUES ('link-m1','th1','topic','t1-m1',datetime('now'))").run();
-  db.prepare("INSERT INTO theme_links(id,theme_id,ref_type,ref_id,created_at) VALUES ('link-m2','th1','topic','t1-m2',datetime('now'))").run();
+  db.prepare("INSERT INTO theme_links(id,theme_id,ref_type,ref_id,created_at) VALUES ('link-anchor','th1','topic','t1-m2',datetime('now'))").run();
+  db.prepare("INSERT INTO attachments(id,user_id,ref_type,ref_id,filename,stored_as,size,created_at) VALUES ('att','u1','topic','t1-m2','f','stored-anchor',5,datetime('now'))").run();
 
   archive(db, 'u1', 'meeting', 'm1', new Date().toISOString());
 
-  const result = purgeMeeting(db, { deleteForRefs }, 'u1', 'm1');
-  assert.equal(result.deleted.themeLinks, 1);
+  // links-Hook (B1-Ops-Stub): Ablage wird entfernt, Item bleibt mit einer Ablage -> aufloesen; keine Orphans.
+  const links = {
+    classifyForRemoval: () => ({ orphanRefs: [], linkedRefs: [] }),
+    reanchorAwayFromMeeting: () => ({ reanchored: 0 }),
+    detachPlacements: (d, refs) => {
+      for (const r of refs) {
+        const row = d.prepare('SELECT item_id FROM topics WHERE id=?').get(r.refId);
+        if (row && row.item_id) {
+          d.prepare("UPDATE topics SET item_id=NULL WHERE item_id=? AND id!=?").run(row.item_id, r.refId);
+          d.prepare('DELETE FROM items WHERE id=?').run(row.item_id);
+        }
+      }
+      return { orphanRefs: [] };
+    },
+  };
+  const result = purgeMeeting(db, { deleteForRefs }, 'u1', 'm1', links);
+  assert.equal(result.deleted.topics, 1);
+  assert.equal(result.deleted.themeLinks, 0);
+  assert.equal(result.deleted.attachments, 0);
+  assert.deepEqual(result.storedFiles, []);
 
-  // m2 (nicht archiviert) und dessen Topic-Kopie/Theme-Link bleiben unangetastet.
+  // Andere Ablage samt allen Kind-Daten bleibt vollstaendig erhalten.
   assert.equal(db.prepare("SELECT COUNT(*) c FROM meetings WHERE id='m2'").get().c, 1);
   assert.equal(db.prepare("SELECT COUNT(*) c FROM topics WHERE id='t1-m2'").get().c, 1);
   assert.equal(db.prepare("SELECT COUNT(*) c FROM theme_links WHERE ref_id='t1-m2'").get().c, 1);
-  // Das Theme selbst bleibt bestehen (nicht Teil der Purge-Kaskade).
+  assert.equal(db.prepare("SELECT COUNT(*) c FROM attachments WHERE ref_id='t1-m2'").get().c, 1);
   assert.equal(db.prepare("SELECT COUNT(*) c FROM themes WHERE id='th1'").get().c, 1);
+  assert.equal(db.prepare("SELECT item_id FROM topics WHERE id='t1-m2'").get().item_id, null);
 });
 
 test('purgeMeeting: 409-Vorbedingung wird NICHT hier geprüft (Router-Verantwortung) - Aufruf auf nicht-archiviertem Meeting purged trotzdem (Dokumentation der Zuständigkeit)', (t) => {
