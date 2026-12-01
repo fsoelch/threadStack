@@ -5,7 +5,7 @@ const Database = require('better-sqlite3');
 const { runCoreMigrations } = require('../db/schema');
 const { runArchiveMigrations } = require('../lib/archive/schema');
 const { runLinksSchemaMigrations } = require('../lib/links/schema');
-const { canonicalTopicSql, canonicalTodoSql, itemOpenSql } = require('../lib/links/sql');
+const { canonicalTopicSql, canonicalTodoSql, itemOpenSql, itemDoneSql } = require('../lib/links/sql');
 const { itemDoneOf } = require('../lib/links/read');
 
 function mkDb() {
@@ -123,6 +123,23 @@ test('itemOpenSql ist aequivalent zu itemDoneOf fuer alle Archiv-/Done-Kombinati
       assert.equal(openById.get(id), e.done ? 0 : 1, `Item ${e.itemId} via ${id}`);
     }
   }
+
+  // itemDoneSql ist das exakte Komplement (0/1-Integer) fuer alle Kombinationen.
+  const doneTopic = db.prepare(`SELECT t.id, ${itemDoneSql('t', 'topic')} AS d FROM topics t WHERE t.item_id IS NOT NULL`).all();
+  const doneTodo = db.prepare(`SELECT d.id, ${itemDoneSql('d', 'todo')} AS d FROM todos d WHERE d.item_id IS NOT NULL`).all();
+  for (const r of [...doneTopic, ...doneTodo]) assert.equal(r.d, 1 - openById.get(r.id), r.id);
+});
+
+test('itemDoneSql: eigenstaendig = done-Spalte; Alias-/Art-Validierung wie itemOpenSql', () => {
+  const db = mkDb();
+  db.prepare("INSERT INTO meetings(id,user_id,title,created_at) VALUES ('m','u','A','t')").run();
+  db.prepare("INSERT INTO topics(id,meeting_id,title,created_at,done) VALUES ('a','m','x','t',0),('b','m','x','t',1)").run();
+  const t = db.prepare(`SELECT t.id, ${itemDoneSql('t', 'topic')} AS d FROM topics t ORDER BY t.id`).all();
+  assert.deepEqual(t.map((r) => r.d), [0, 1]);
+  for (const bad of ['', 'T', '1a', 'a b', 'a;--', null, 'li', '_lk_t']) {
+    assert.throws(() => itemDoneSql(bad, 'topic'), TypeError);
+  }
+  assert.throws(() => itemDoneSql('t', 'meeting'), TypeError);
 });
 
 test('itemOpenSql: eigenstaendig -> offen gdw. done = 0', () => {

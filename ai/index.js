@@ -7,7 +7,8 @@ const crypto = require('crypto');
 // nachformulieren (Wiederverwendungsgebot, CLAUDE.md).
 const archive   = require('../lib/archive');
 // Verlinkungskonzept (B4): Item-Inhalte gehen je KI-Anfrage nur EINMAL an den
-// Provider (canonical-Filter); Schema-Weiche haelt aeltere DBs lauffaehig.
+// Provider (canonical-Filter). Item-Ebene nur per explizitem Opt-in
+// `itemLevel: true` (DI-Flag, kein Schema-Sniffing); Default = Altverhalten.
 const { canonicalTopicSql, itemOpenSql } = require('../lib/links/sql');
 const { canonicalRef } = require('../lib/links/read');
 const { placeholders } = require('../lib/http');
