@@ -13,6 +13,8 @@
 // Ausschliesslich additiv: CREATE TABLE/INDEX IF NOT EXISTS, ALTER TABLE ADD
 // COLUMN nach PRAGMA-table_info-Existenzcheck. Kein DROP/Datenverlust-Pfad.
 
+const { hasColumn } = require('../lib/sql');
+
 // Befuellt search_index (FTS5) komplett neu aus den Inhaltstabellen -
 // extrahiert aus der Erst-Migration unten (Arbeitspaket B1, Backup/Restore),
 // damit lib/backup/restore.js denselben Aufbau-Code wiederverwenden kann,
@@ -20,10 +22,6 @@
 // `content_text` fuer Wissensseiten, falls die Spalte existiert (Phase-4-
 // Migration unten), sonst das aeltere `content` (Erststart vor dieser
 // Migration) - identische Fallunterscheidung wie beim content_text-Rollout.
-function hasColumn(db, table, column) {
-  return db.prepare(`PRAGMA table_info(${table})`).all().some((c) => c.name === column);
-}
-
 function rebuildSearchIndex(db) {
   const knowledgeBody = hasColumn(db, 'knowledge_pages', 'content_text') ? 'content_text' : 'content';
   db.transaction(() => {
@@ -234,9 +232,7 @@ function runCoreMigrations(db, { htmlToText }) {
   
   // ── Migration: updated_at + AI settings extensions (v1.1, Phase 3) ──
   (function migratePhase3() {
-    function hasCol(table, name) {
-      return db.prepare(`PRAGMA table_info(${table})`).all().some(c => c.name === name);
-    }
+    const hasCol = (table, name) => hasColumn(db, table, name);
     if (!hasCol('topics', 'updated_at')) {
       db.exec(`ALTER TABLE topics ADD COLUMN updated_at TEXT NOT NULL DEFAULT ''`);
       db.exec(`UPDATE topics SET updated_at = created_at WHERE updated_at = ''`);
@@ -473,7 +469,7 @@ function runCoreMigrations(db, { htmlToText }) {
   // content_text hält den auf reinen Text reduzierten Inhalt (via htmlToText) für
   // FTS/Snippets; content bleibt das sanitized HTML für die Anzeige.
   {
-    const hasContentText = db.prepare('PRAGMA table_info(knowledge_pages)').all().some(c => c.name === 'content_text');
+    const hasContentText = hasColumn(db, 'knowledge_pages', 'content_text');
     if (!hasContentText) {
       db.transaction(() => {
         db.exec(`ALTER TABLE knowledge_pages ADD COLUMN content_text TEXT NOT NULL DEFAULT ''`);

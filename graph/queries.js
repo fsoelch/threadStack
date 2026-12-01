@@ -10,7 +10,7 @@ const archive = require('../lib/archive');
 // Verlinkungskonzept (B4): `done` von todo/topic-Knoten ist Item-Ebene
 // ("insgesamt erledigt"). Knoten entstehen ohnehin nur fuer den Anker
 // (theme_links haengen am Anker-Ref).
-const { itemOpenSql } = require('../lib/links/sql');
+const { itemDoneSql } = require('../lib/links/sql');
 
 // Harte Obergrenze für die Anzahl der im Graphen zurückgegebenen Knoten.
 // Darüber wird deterministisch abgeschnitten (Priorität: themes, dann
@@ -33,8 +33,8 @@ function nodeKey(type, id) {
 // Join erzwungen (kein Vertrauen in theme_links/knowledge_*_links allein).
 function fetchGraphRows(db, userId, { itemLevel = false } = {}) {
   const linked = itemLevel === true;
-  const todoDone  = linked ? `(CASE WHEN ${itemOpenSql('td', 'todo')} THEN 0 ELSE 1 END)` : 'td.done';
-  const topicDone = linked ? `(CASE WHEN ${itemOpenSql('tp', 'topic')} THEN 0 ELSE 1 END)` : 'tp.done';
+  const todoDone  = linked ? itemDoneSql('td', 'todo') : 'td.done';
+  const topicDone = linked ? itemDoneSql('tp', 'topic') : 'tp.done';
   // 1) Alle Themes (Topics) des Nutzers.
   const themes = db.prepare(
     'SELECT id, title, description, parent_id, created_at FROM themes WHERE user_id=? ORDER BY created_at'

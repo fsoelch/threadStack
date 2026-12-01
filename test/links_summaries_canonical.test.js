@@ -107,8 +107,8 @@ function counting(db) {
 
 test('GET /summaries mit canonicalRefs: Statement-Zahl unabhaengig von der Ref-Anzahl (kein N+1 durch Kanonisierung)', async () => {
   const db = mkDb();
-  // 40 verknuepfte Items (Anker = ToDo, Ablage = Thema); Refs sind ToDos, weil
-  // service.isTopicArchived (vorbestehend, nicht Teil von B3) je Thema eine Query macht.
+  // 40 verknuepfte Items (Anker = ToDo, Ablage = Thema); Refs sind ToDos (die
+  // Archiv-Pruefung fuer Themen-Refs deckt der forRefs-Budget-Test unten ab).
   for (let i = 0; i < 40; i++) {
     db.prepare("INSERT INTO meetings(id,user_id,title,color,sort_order,created_at) VALUES (?,'u1','M','#000',0,'t')").run(`mx${i}`);
     db.prepare("INSERT INTO items(id,user_id,anchor_ref_type,anchor_ref_id,created_at,updated_at) VALUES (?,'u1','todo',?,'t','t')").run(`ix${i}`, `x${i}`);
@@ -127,6 +127,35 @@ test('GET /summaries mit canonicalRefs: Statement-Zahl unabhaengig von der Ref-A
   const small = await run(2);
   const big = await run(40);
   assert.equal(big, small);
+});
+
+test('service.forRefs: Archiv-Pruefung fuer Themen-Refs gebuendelt (N=2 vs N=40 gleiche Statement-Zahl)', () => {
+  const db = mkDb();
+  for (let i = 0; i < 40; i++) {
+    db.prepare("INSERT INTO meetings(id,user_id,title,color,sort_order,created_at) VALUES (?,'u1','M','#000',0,'t')").run(`ma${i}`);
+    db.prepare("INSERT INTO topics(id,meeting_id,title,description,created_at) VALUES (?,?,'T',?,'t')").run(`z${i}`, `ma${i}`, LONG);
+  }
+  // Jedes zweite Meeting archiviert -> Ergebnis muss weiterhin pro Ref stimmen.
+  for (let i = 0; i < 40; i += 2) {
+    db.prepare("INSERT INTO archive_state(ref_type,ref_id,user_id,archived_at) VALUES ('meeting',?,'u1','t')").run(`ma${i}`);
+  }
+  const run = (n) => {
+    const { db: cdb, state } = counting(db);
+    const items = Array.from({ length: n }, (_, i) => ({ refType: 'topic', refId: `z${i}` }));
+    // Scheduler-Stub meldet "pending" -> sichtbar, welche Refs anwendbar sind.
+    const scheduler = { status: () => ({ state: 'pending' }) };
+    const res = service.forRefs(cdb, 'u1', items, { settings: ENABLED, scheduler });
+    assert.equal(res.size, n);
+    for (let i = 0; i < n; i++) {
+      const view = res.get(`topic:z${i}`);
+      // archiviert -> not_applicable; nicht archiviert -> Beschreibung anwendbar
+      assert.equal(view.description.status, i % 2 === 0 ? 'not_applicable' : 'pending', `z${i}`);
+    }
+    return state.n;
+  };
+  const small = run(2);
+  const big = run(40);
+  assert.equal(big, small, `Statements N=40: ${big}, N=2: ${small}`);
 });
 
 function mkApp(db, extra = {}) {
