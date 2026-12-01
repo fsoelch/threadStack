@@ -78,6 +78,27 @@ test('Server: mit BASE_PATH gesetzt trägt das ausgelieferte HTML das Präfix au
   }
 });
 
+test('Server: mit BASE_PATH traegt JEDES /assets/-Script und -Stylesheet das Praefix (inkl. links.js)', async () => {
+  const dir = setupEnv();
+  process.env.BASE_PATH = '/notes';
+  const { app } = loadServer(REPO_ROOT);
+  try {
+    const res = await request(app).get('/notes');
+    assert.equal(res.status, 200);
+    assert.match(res.text, /src="\/notes\/assets\/links\.js"/);
+    assert.doesNotMatch(res.text, /(src|href)="\/assets\//, 'kein Asset ohne BASE-Praefix');
+    // Jede referenzierte Datei ist unter dem Praefix erreichbar
+    const refs = [...res.text.matchAll(/(?:src|href)="(\/notes\/assets\/[^"]+)"/g)].map(m => m[1]);
+    assert.ok(refs.length >= 10);
+    for (const r of refs) {
+      const a = await request(app).get(r);
+      assert.equal(a.status, 200, r);
+    }
+  } finally {
+    cleanup(dir);
+  }
+});
+
 test('Nav: "Fortschritt"-Eintrag ist vorhanden und selektierbar', async () => {
   const { window, document, jsdomErrors } = loadApp();
   await tick();
