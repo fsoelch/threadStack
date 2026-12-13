@@ -4,7 +4,7 @@ const cryptoMod = require('./crypto');
 // SSRF-Absicherung für den nutzerdefinierten Azure-Endpoint (Security Review,
 // Mittel, A10): dieselbe Blockliste/URL-Validierung wie beim Link-Fetch-
 // Feature wiederverwenden statt einer zweiten Prüfung (Wiederverwendungsgebot).
-const { assertUrlAllowed, SafeFetchError } = require('../lib/safe-fetch');
+const { assertUrlAllowed, assertPublicHostnameSyntax, SafeFetchError } = require('../lib/safe-fetch');
 const { httpErr } = require('./errors');
 
 // ── Settings helpers ─────────────────────────────────────────
@@ -49,22 +49,29 @@ function saveSettings(db, userId, patch, encryptionKey) {
   const params  = [];
 
   function set(col, val) { updates.push(`${col}=?`); params.push(val); }
+  let endpointChanged = false;
 
   if (patch.provider != null)               set('provider', String(patch.provider));
   if (patch.model != null)                   set('model', String(patch.model));
   if (patch.azure_endpoint != null) {
     const endpoint = String(patch.azure_endpoint);
     if (endpoint !== '') {
-      // Literale IP-Ziele (Loopback/Link-Local/Metadaten-Dienste/RFC1918 etc.)
-      // ablehnen; Hostname-basiertes DNS-Rebinding wird beim eigentlichen
-      // Request nicht zusätzlich geprüft (kein Lookup-Hook für den Azure-SDK-
-      // Client) - siehe Abschlussbericht.
-      try { assertUrlAllowed(endpoint); }
+      // Literale IPs sowie localhost/interne Hostnamen ablehnen, nur https zulassen.
+      // Aufloesung/Adresspruefung (DNS-Rebinding, Redirects) erfolgt zur Laufzeit
+      // in ai/providers/azure.js (Lookup-Hook-Agent + assertHostResolvesPublic).
+      try {
+        const parsed = assertUrlAllowed(endpoint);
+        if (parsed.protocol !== 'https:') {
+          throw new SafeFetchError('invalid_url', 'Nur https-Endpoints sind erlaubt.');
+        }
+        assertPublicHostnameSyntax(parsed);
+      }
       catch (e) {
         if (e instanceof SafeFetchError) throw httpErr(400, 'Ungültiger oder nicht erlaubter Azure-Endpoint.');
         throw e;
       }
     }
+    if (endpoint !== (row.azure_endpoint || '')) endpointChanged = true;
     set('azure_endpoint', endpoint);
   }
   if (patch.azure_api_version != null)       set('azure_api_version', String(patch.azure_api_version));
@@ -88,6 +95,11 @@ function saveSettings(db, userId, patch, encryptionKey) {
       set('api_key_encrypted', cryptoMod.encryptKey(patch.api_key, encryptionKey));
       set('api_key_last4', cryptoMod.last4(patch.api_key));
     }
+  } else if (endpointChanged && row.api_key_encrypted) {
+    // Key-/Endpoint-Bindung: Endpoint geaendert ohne neuen Key => gespeicherten Key
+    // verwerfen, damit er nicht an ein umgebogenes Ziel gesendet wird.
+    set('api_key_encrypted', '');
+    set('api_key_last4', '');
   }
   if (updates.length) {
     updates.push('updated_at=?'); params.push(now);

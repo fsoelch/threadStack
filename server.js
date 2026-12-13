@@ -198,7 +198,13 @@ if (db.prepare('SELECT COUNT(*) as c FROM users').get().c === 0) {
   console.log('\n┌──────────────────────────────────────────────┐');
   console.log('│  Erster Start — Standard-Admin angelegt:     │');
   console.log(`│  Benutzername : admin                        │`);
-  console.log(`│  Passwort     : ${initPw.padEnd(28)}│`);
+  // Passwort NICHT ins Log schreiben: in eine nur fuer den Besitzer lesbare Datei ablegen.
+  const initPwFile = path.join(DATA_DIR, 'initial-admin-password.txt');
+  fs.mkdirSync(DATA_DIR, { recursive: true });
+  fs.writeFileSync(initPwFile, `username: admin\npassword: ${initPw}\n`, { mode: 0o600 });
+  fs.chmodSync(initPwFile, 0o600);
+  console.log('│  Passwort     : nicht im Log (siehe Datei unten)     │');
+  console.log(`│  Datei        : ${initPwFile}`);
   console.log('│  Bitte nach dem ersten Login ändern!         │');
   console.log('└──────────────────────────────────────────────┘\n');
 }
@@ -216,7 +222,34 @@ function recordFailedLogin(ip) {
   e.count++;
   loginAttempts.set(ip, e);
 }
-function clearLoginAttempts(ip) { loginAttempts.delete(ip); }
+
+// ── Per-Account-Drosselung fuer Login-Fehlversuche (zusaetzlich zur IP-Drosselung) ──
+const ACCOUNT_LOGIN_MAX = 10;
+const ACCOUNT_LOGIN_WINDOW_MS = 15 * 60 * 1000;
+const ACCOUNT_LOGIN_MAX_KEYS = 10000;
+const accountLoginFailures = new Map();
+const accountLoginKey = (name) => String(name).normalize('NFKC').trim().toLowerCase().slice(0, 128);
+function accountLoginFailureCount(key) {
+  const e = accountLoginFailures.get(key);
+  if (!e) return 0;
+  const cutoff = Date.now() - ACCOUNT_LOGIN_WINDOW_MS;
+  e.attempts = e.attempts.filter(t => t > cutoff);
+  if (e.attempts.length === 0) { accountLoginFailures.delete(key); return 0; }
+  return e.attempts.length;
+}
+function isAccountLoginBlocked(key) {
+  return accountLoginFailureCount(key) >= ACCOUNT_LOGIN_MAX;
+}
+function recordAccountLoginFailure(key) {
+  const e = accountLoginFailures.get(key) || { attempts: [] };
+  accountLoginFailures.delete(key); // Einfuegereihenfolge aktualisieren (LRU-artig)
+  if (accountLoginFailures.size >= ACCOUNT_LOGIN_MAX_KEYS) {
+    accountLoginFailures.delete(accountLoginFailures.keys().next().value);
+  }
+  e.attempts.push(Date.now());
+  accountLoginFailures.set(key, e);
+}
+function clearAccountLoginFailures(key) { accountLoginFailures.delete(key); }
 setInterval(() => {
   const now = Date.now();
   for (const [k, v] of loginAttempts) if (now >= v.until) loginAttempts.delete(k);
@@ -460,8 +493,18 @@ const requireAuth = (req, res, next) => {
 };
 const requireAdmin = (req, res, next) => {
   if (!req.session.uid) return res.status(401).json({ error: 'Nicht angemeldet' });
-  const u = db.prepare('SELECT role FROM users WHERE id=?').get(req.session.uid);
-  if (u?.role !== 'admin') return res.status(403).json({ error: 'Keine Berechtigung' });
+  let u;
+  try {
+    u = db.prepare('SELECT role, password_hash FROM users WHERE id=?').get(req.session.uid);
+  } catch (err) {
+    console.error('[auth] Admin-Pruefung fehlgeschlagen:', err && err.message);
+    return res.status(500).json({ error: 'Interner Serverfehler' });
+  }
+  // Gleiche Sitzungsbindung wie requireAuth: nach Passwortwechsel/-reset ungueltig.
+  if (!u || !req.session.pwv || req.session.pwv !== pwFingerprint(u.password_hash)) {
+    return req.session.destroy(() => res.status(401).json({ error: 'Nicht angemeldet' }));
+  }
+  if (u.role !== 'admin') return res.status(403).json({ error: 'Keine Berechtigung' });
   next();
 };
 
@@ -503,20 +546,43 @@ function linkInfoOfRow(userId, refType, row) {
 const A = BASE + '/api';
 
 // ── Auth routes ──────────────────────────────────────────────
-app.post(`${A}/login`, (req, res) => {
+let loginHashInFlight = 0;
+const LOGIN_HASH_MAX_CONCURRENCY = 4;
+app.post(`${A}/login`, async (req, res) => {
   const ip = req.ip || req.socket?.remoteAddress || 'unknown';
   if (isLoginBlocked(ip))
     return res.status(429).json({ error: 'Zu viele Fehlversuche — bitte 15 Minuten warten.' });
   const { username, password } = req.body || {};
   if (!username || !password) return res.status(400).json({ error: 'Benutzername und Passwort erforderlich' });
-  const u = db.prepare('SELECT * FROM users WHERE username=?').get(username);
-  // Always run bcrypt to prevent user-enumeration via timing difference
-  const valid = bcrypt.compareSync(password, u ? u.password_hash : DUMMY_HASH);
+  if (typeof username !== 'string' || typeof password !== 'string' || username.length > 128 || password.length > 1024)
+    return res.status(400).json({ error: 'Benutzername und Passwort erforderlich' });
+  const acctKey = accountLoginKey(username);
+  if (isAccountLoginBlocked(acctKey))
+    return res.status(429).json({ error: 'Zu viele Fehlversuche — bitte 15 Minuten warten.' });
+  if (loginHashInFlight >= LOGIN_HASH_MAX_CONCURRENCY) {
+    res.set('Retry-After', '5');
+    return res.status(503).json({ error: 'Server ausgelastet — bitte spaeter erneut versuchen.' });
+  }
+  loginHashInFlight++;
+  let u, valid;
+  try {
+    u = db.prepare('SELECT * FROM users WHERE username=?').get(username);
+    // Always run bcrypt to prevent user-enumeration via timing difference (async: blockiert den Event-Loop nicht)
+    valid = await bcrypt.compare(password, u ? u.password_hash : DUMMY_HASH);
+  } catch (err) {
+    console.error('[auth] Login-Pruefung fehlgeschlagen:', err && err.message);
+    return res.status(500).json({ error: 'Interner Serverfehler' });
+  } finally {
+    loginHashInFlight--;
+  }
   if (!u || !valid) {
     recordFailedLogin(ip);
+    recordAccountLoginFailure(acctKey);
     return res.status(401).json({ error: 'Falscher Benutzername oder Passwort' });
   }
-  clearLoginAttempts(ip);
+  // Nur den Zaehler des authentifizierten Kontos zuruecksetzen; der IP-Zaehler bleibt
+  // bestehen, damit ein gueltiger Login das Budget fuer Rate-Guessing nicht zuruecksetzt.
+  clearAccountLoginFailures(acctKey);
   req.session.regenerate(err => {
     if (err) return res.status(500).json({ error: 'Sitzungsfehler' });
     req.session.uid = u.id;
@@ -563,6 +629,10 @@ app.put(`${A}/password`, requireAuth, (req, res) => {
   const newHash = bcrypt.hashSync(newPw, BCRYPT_ROUNDS);
   db.prepare('UPDATE users SET password_hash=? WHERE id=?').run(newHash, req.session.uid);
   recordPwChange(req.session.uid);
+  // Datei mit dem Initial-Passwort entfernen, sobald der Admin sein Passwort geaendert hat
+  if (u.role === 'admin') {
+    try { fs.rmSync(path.join(DATA_DIR, 'initial-admin-password.txt'), { force: true }); } catch (e) { /* best effort */ }
+  }
   // Rotate session so any stolen session cookie is invalidated
   const savedUid = req.session.uid;
   req.session.regenerate(err => {
@@ -1933,20 +2003,39 @@ app.post(`${A}/users`, requireAdmin, (req, res) => {
 });
 
 app.put(`${A}/users/:id`, requireAdmin, (req, res) => {
-  if (!db.prepare('SELECT 1 FROM users WHERE id=?').get(req.params.id))
+  const target = db.prepare('SELECT id, role FROM users WHERE id=?').get(req.params.id);
+  if (!target)
     return res.status(404).json({ error: 'Benutzer nicht gefunden' });
   const { password, role } = req.body || {};
+  if (password !== undefined && password !== null && password !== '') {
+    if (typeof password !== 'string' || password.length < 8)
+      return res.status(400).json({ error: 'Passwort mindestens 8 Zeichen' });
+  }
+  const newRole = role ? (role === 'admin' ? 'admin' : 'user') : null;
+  // Guards laufen vor jedem Schreibzugriff, damit abgelehnte Requests nichts aendern.
+  if (newRole === 'user' && target.role === 'admin') {
+    if (target.id === req.session.uid)
+      return res.status(400).json({ error: 'Sie können Ihre eigene Administratorrolle nicht entfernen' });
+    const adminCount = db.prepare("SELECT COUNT(*) AS n FROM users WHERE role='admin'").get().n;
+    if (adminCount <= 1)
+      return res.status(409).json({ error: 'Der letzte Administrator kann nicht herabgestuft werden' });
+  }
   if (password) {
-    if (password.length < 8) return res.status(400).json({ error: 'Passwort mindestens 8 Zeichen' });
     db.prepare('UPDATE users SET password_hash=? WHERE id=?').run(bcrypt.hashSync(password, BCRYPT_ROUNDS), req.params.id);
   }
-  if (role) db.prepare('UPDATE users SET role=? WHERE id=?').run(role==='admin'?'admin':'user', req.params.id);
+  if (newRole) db.prepare('UPDATE users SET role=? WHERE id=?').run(newRole, req.params.id);
   res.json({ ok: true });
 });
 
 app.delete(`${A}/users/:id`, requireAdmin, (req, res) => {
   if (req.params.id === req.session.uid)
     return res.status(400).json({ error: 'Sie können sich nicht selbst löschen' });
+  const delTarget = db.prepare('SELECT id, role FROM users WHERE id=?').get(req.params.id);
+  if (delTarget && delTarget.role === 'admin') {
+    const adminCount = db.prepare("SELECT COUNT(*) AS n FROM users WHERE role='admin'").get().n;
+    if (adminCount <= 1)
+      return res.status(409).json({ error: 'Der letzte Administrator kann nicht gelöscht werden' });
+  }
   db.prepare('DELETE FROM users WHERE id=?').run(req.params.id);
   res.json({ ok: true });
 });
