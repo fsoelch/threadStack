@@ -465,11 +465,64 @@
       self.state.refExists = !detail.ref || detail.ref.exists !== false;
       self.state.expanded = {};
       self.render();
+      self.loadProposal();
     }).catch(function () {
       if (self.destroyed) return;
       self.state.loading = false;
       self.state.error = genericErrorMessage();
       self.render();
+    });
+  };
+
+  TimelineInstance.prototype.loadProposal = function () {
+    var self = this;
+    var host = getHost();
+    clearTimeout(this.proposalTimer);
+    if (!this.showNextStep || !host || !host.api || this.destroyed) return;
+    var requestId = this.proposalRequestId = (this.proposalRequestId || 0) + 1;
+    host.api('GET', '/api/summaries?refs=' + encodeURIComponent(this.refType + ':' + this.refId), null).then(function (result) {
+      if (self.destroyed || self.proposalRequestId !== requestId) return;
+      self.state.proposal = result && result.summaries && result.summaries[self.refType + ':' + self.refId] && result.summaries[self.refType + ':' + self.refId].next_step;
+      self.renderHead();
+      if (self.state.proposal && self.state.proposal.status === 'pending') {
+        self.proposalTimer = setTimeout(function () { self.loadProposal(); }, 2000);
+      }
+    }).catch(function () {
+      if (!self.destroyed && self.proposalRequestId === requestId) { self.state.proposal = { status: 'load_error' }; self.renderHead(); }
+    });
+  };
+
+  TimelineInstance.prototype.retryProposal = function () {
+    var self = this;
+    var host = getHost();
+    if (!host || !host.api) return;
+    if (this.state.proposal && this.state.proposal.status === 'load_error') { this.loadProposal(); return; }
+    var confirmation = this.state.proposal && this.state.proposal.errorCode === 'confirmation_required';
+    var approved = confirmation && host.confirm
+      ? Promise.resolve(host.confirm({ title: 'KI-Kosten bestätigen', message: 'Für die Erzeugung können KI-Kosten anfallen. Möchtest du fortfahren?' }))
+      : Promise.resolve(!confirmation);
+    approved.then(function (ok) {
+      if (!ok || self.destroyed) return;
+      var path = '/api/summaries/next_step/' + encodeURIComponent(self.refType) + '/' + encodeURIComponent(self.refId) + '/regenerate' + (confirmation ? '?confirm=true' : '');
+      return host.api('POST', path, {}).then(function () { self.loadProposal(); });
+    }).catch(function () {
+      if (host.toast) host.toast('Der Vorschlag konnte nicht erneut erzeugt werden.', 'error');
+    });
+  };
+
+  TimelineInstance.prototype.proposalAction = function (action) {
+    var self = this;
+    var host = getHost();
+    var proposal = this.state.proposal;
+    if (!host || !host.api || !proposal) return;
+    var path = '/api/summaries/next_step/' + encodeURIComponent(this.refType) + '/' + encodeURIComponent(this.refId) + '/' + action;
+    this.proposalRequestId = (this.proposalRequestId || 0) + 1;
+    clearTimeout(this.proposalTimer);
+    host.api('POST', path, { sourceVersion: proposal.sourceVersion, proposalId: proposal.proposalId, expectedNextStep: this.state.nextStep || '' }).then(function () {
+      if (!self.destroyed) { self.state.proposal = null; self.load(true); }
+    }).catch(function () {
+      if (host.toast) host.toast('Der Vorschlag konnte nicht übernommen werden. Bitte erneut versuchen.', 'error');
+      if (!self.destroyed) self.load(true);
     });
   };
 
@@ -592,6 +645,10 @@
         var again = self.rootEl.querySelector('[data-action="toggle-more"][data-entry-id="' + cssEscape(entryId) + '"]');
         if (again) again.focus();
       }, 0);
+    } else if (action === 'retry-proposal') {
+      this.retryProposal();
+    } else if (action === 'accept-proposal' || action === 'dismiss-proposal') {
+      this.proposalAction(action === 'accept-proposal' ? 'accept' : 'dismiss');
     } else if (action === 'edit-nextstep') {
       this.openNextStepDialogFor();
     } else if (action === 'edit-entry') {
@@ -747,6 +804,25 @@
     nextRow.appendChild(nextText);
     nextRow.appendChild(nextBtn);
     head.appendChild(nextRow);
+    var proposal = this.state.proposal;
+    if (proposal && proposal.status === 'pending') {
+      var pending = el('p', { 'aria-live': 'polite' });
+      pending.textContent = 'KI-Vorschlag wird erstellt …';
+      head.appendChild(pending);
+    } else if (proposal && proposal.status === 'ready' && proposal.text) {
+      var row = el('div', { class: 'progress-nextstep-row' });
+      var text = el('span', { class: 'progress-row-text' });
+      text.textContent = 'KI-Vorschlag: ' + proposal.text;
+      row.appendChild(text);
+      row.appendChild(el('button', { type: 'button', 'data-action': 'accept-proposal', class: 'progress-btn progress-btn-secondary' }, 'Übernehmen'));
+      row.appendChild(el('button', { type: 'button', 'data-action': 'dismiss-proposal', class: 'progress-btn progress-btn-secondary' }, 'Verwerfen'));
+      head.appendChild(row);
+    } else if (proposal && (proposal.status === 'error' || proposal.status === 'load_error' || proposal.status === 'stale')) {
+      var error = el('p', { role: 'status' });
+      error.textContent = proposal.status === 'stale' ? 'Der KI-Vorschlag ist nicht mehr aktuell.' : proposal.status === 'load_error' ? 'KI-Vorschlag konnte nicht geladen werden.' : proposal.errorCode === 'confirmation_required' ? 'Für den KI-Vorschlag ist eine Kostenbestätigung erforderlich.' : 'KI-Vorschlag konnte nicht erstellt werden.';
+      head.appendChild(error);
+      head.appendChild(el('button', { type: 'button', 'data-action': 'retry-proposal', class: 'progress-btn progress-btn-secondary' }, 'Erneut versuchen'));
+    }
   };
 
   /** Zeitstrahl-Körper. Beschreibt ausschließlich `.progress-timeline-body`. */
@@ -831,6 +907,7 @@
   TimelineInstance.prototype.destroy = function () {
     if (this.destroyed) return;
     this.destroyed = true;
+    clearTimeout(this.proposalTimer);
     this.rootEl.removeEventListener('click', this._onClick);
     // Invariante: beide Slots werden ZUERST an ihre Heimatposition
     // zurückgehängt, DANACH erst wird der Container geleert — sonst würden

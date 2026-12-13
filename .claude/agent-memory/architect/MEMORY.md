@@ -5,6 +5,7 @@
 - [Paketschnitt Momentum-Feature](paket_momentum.md) — additives Antwortfeld statt Extra-Request fuer Sofort-Feedback, Client-Zeitzone statt gespeicherter Zeitzone, Migration neuer Spalten auf Fremdtabellen im Feature-Modul.
 - [Offline-Modus iOS](paket_offline_ios.md) — Outbox+lokale IDs, Idempotenz-Mapping-Tabelle, Sync ohne Auto-401-Renewal, Offline-Boot, Overlay.
 - [Paketschnitt Backup/Restore-Feature](paket_backup.md) — In-Process-Restore per ATTACH statt Prozessneustart (const-db-Closure-Problem), Dateiname statt DB-Tabelle als Backup-Metadaten, better-sqlite3 Online-Backup-API, expliziter Session-Store fuer .clear().
+- [Verlinkungskonzept Items](paket_verlinkung.md) — Anker-Modell + canonicalRef, Liste ref-gebundener Kind-Tabellen, Legacy-isTodo, Restore laesst Live-only-Tabellen stehen.
 
 ## Session-Renewal-Architektur (2026-09-11)
 - Bei "401 automatisch abfangen" IMMER pruefen, ob `login`/`logout`/`/me`-Probe-

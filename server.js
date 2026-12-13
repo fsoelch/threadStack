@@ -268,36 +268,114 @@ function fail(res, status, code, msg, extra) {
 // lib/client-idempotency (auch vom Links-Router genutzt).
 const handleClientTokenReplay = clientIdem.createReplayHandler({ db, fail });
 
+// Endkontrolle fuer URL-Attribute (Stored-XSS-Haertung): tokenisiert Tags wie
+// ein HTML-Parser (quoted, single-quoted UND unquoted Werte), dekodiert
+// HTML-Entities, entfernt Whitespace/Steuerzeichen und ersetzt Werte, die zu
+// javascript:/vbscript:/data: aufloesen, durch "#". Linear (kein Backtracking).
+const URL_ATTR_NAMES = new Set(['href', 'src', 'action', 'formaction', 'xlink:href', 'poster', 'background', 'lowsrc', 'dynsrc', 'codebase', 'cite', 'ping', 'manifest', 'data', 'values', 'to', 'from', 'by']);
+const NAMED_ENTITY_CHARS = new Map([
+  ['colon', ':'], ['tab', '\t'], ['newline', '\n'], ['lpar', '('], ['rpar', ')'],
+  ['amp', '&'], ['quot', '"'], ['apos', "'"], ['lt', '<'], ['gt', '>'],
+  ['sol', '/'], ['num', '#'], ['semi', ';'], ['period', '.'],
+]);
+
+function decodeEntitiesForUrlCheck(v) {
+  let cur = String(v);
+  for (let round = 0; round < 3; round++) {
+    const next = cur.replace(/&(?:#(\d{1,8})|#[xX]([0-9a-fA-F]{1,8})|([A-Za-z][A-Za-z0-9]{1,31}));?/g, (m, dec, hex, name) => {
+      if (name) {
+        const ch = NAMED_ENTITY_CHARS.get(name.toLowerCase());
+        return ch === undefined ? m : ch;
+      }
+      const cp = dec !== undefined ? parseInt(dec, 10) : parseInt(hex, 16);
+      return (cp > 0 && cp <= 0x10FFFF) ? String.fromCodePoint(cp) : '\uFFFD';
+    });
+    if (next === cur) break;
+    cur = next;
+  }
+  return cur;
+}
+
+function isDangerousUrlValue(raw) {
+  const v = decodeEntitiesForUrlCheck(raw)
+    .replace(/[\u0000-\u0020\u007f-\u00a0\u00ad\u1680\u180e\u2000-\u200f\u2028-\u202f\u205f-\u2064\u3000\ufeff]/g, '')
+    .toLowerCase();
+  return /^(?:javascript|vbscript|livescript|mocha|data):/.test(v);
+}
+
+function neutralizeDangerousUrlAttrs(html) {
+  const n = html.length;
+  let out = '';
+  let last = 0;
+  let i = 0;
+  while (i < n) {
+    const lt = html.indexOf('<', i);
+    if (lt === -1) break;
+    i = lt + 1;
+    if (!/[A-Za-z]/.test(html.charAt(i))) continue;
+    while (i < n && !/[\s\/>]/.test(html[i])) i++;      // Tag-Name
+    while (i < n) {                                      // Attribute
+      while (i < n && /[\s\/]/.test(html[i])) i++;
+      if (i >= n) break;
+      if (html[i] === '>') { i++; break; }
+      const nameStart = i;
+      i++;
+      while (i < n && !/[\s\/>=]/.test(html[i])) i++;
+      const name = html.slice(nameStart, i).toLowerCase();
+      let k = i;
+      while (k < n && /\s/.test(html[k])) k++;
+      if (html[k] !== '=') continue;
+      k++;
+      while (k < n && /\s/.test(html[k])) k++;
+      const vStart = k;
+      let vEnd;
+      let raw;
+      const qc = html[k];
+      if (qc === '"' || qc === "'") {
+        const close = html.indexOf(qc, k + 1);
+        vEnd = close === -1 ? n : close + 1;
+        raw = html.slice(k + 1, close === -1 ? n : close);
+      } else {
+        vEnd = k;
+        while (vEnd < n && !/[\s>]/.test(html[vEnd])) vEnd++;
+        raw = html.slice(k, vEnd);
+      }
+      i = vEnd;
+      if (URL_ATTR_NAMES.has(name) && isDangerousUrlValue(raw)) {
+        out += html.slice(last, vStart) + '"#"';
+        last = vEnd;
+      }
+    }
+  }
+  return out + html.slice(last);
+}
+
 function stripUnsafeHtml(s) {
   if (!s || typeof s !== 'string') return s;
-  // Arbeitspaket 7 (Farb-Persistenz), Security-Nachbesserung: die
-  // Farb-Normalisierung MUSS vor der Blacklist laufen, nicht danach.
-  // normalizeInlineColorsInHtml entfernt <font>-Tags mit nicht
-  // normalisierbarer Farbe und kann dadurch zuvor durch ein eingeschobenes
-  // "<...>" zerrissene Payload-Tokens (z.B. "on<font ...>error=") wieder
-  // zusammenwachsen lassen. Liefe das NACH der Blacklist, wuerde genau das
-  // die bereits entschaerften Tokens (script/onerror/javascript:) wieder
-  // herstellen. Reihenfolge spiegelt jetzt den bereits korrekten
-  // Allowlist-Pfad in lib/sanitize.js (Vorpass vor sanitizeHtml).
+  // Arbeitspaket 7 (Farb-Persistenz): Farb-Normalisierung MUSS vor der
+  // Blacklist laufen (siehe lib/sanitize.js, gleiche Reihenfolge).
   const normalized = normalizeInlineColorsInHtml(s);
-  // Security-Nachbesserung (2. Re-Review): Tag-Entfernungen ersetzen durch
-  // ' ' statt '' -- ein ersatzloses '' kann Zeichen davor/danach im String
-  // wieder zu einem neuen Tag/Token verschmelzen lassen (z.B. "<scr" +
-  // "ipt>" -> "<script>" wenn ein dazwischenliegendes <iframe> entfernt
-  // wird, oder "sty" + "le=" -> "style=" wenn ein dazwischenliegendes
-  // <script> entfernt wird). Ein Leerzeichen haelt die Tokens getrennt,
-  // ohne sichtbaren Text zu veraendern.
-  return normalized
+  // Tag-Entfernungen ersetzen durch ' ' statt '' (verhindert das Zusammenwachsen
+  // von Tokens). Offene Tags enden mit `(?:>|$)`: der erste Treffer verbraucht
+  // den Rest - dadurch kein quadratisches Backtracking bei vielen "<embed ".
+  // Die URL-Attribut-Kontrolle laeuft ZULETZT ueber die gesamte Ausgabe.
+  return neutralizeDangerousUrlAttrs(normalized
+    // Kommentare/Raw-Text-Elemente sind fuer Browser Text, fuer den Tokenizer aber Markup
+    // (Tokenizer-Desync): vorab entfernen. Lazy + `|$` => linear.
+    .replace(/<!--[\s\S]*?(?:--!?>|$)/g, ' ')
+    .replace(/<(textarea|title|style|xmp|noembed|noframes|noscript|plaintext|template)\b[\s\S]*?(?:<\/\1\s*>|$)/gi, ' ')
     .replace(/<script\b[\s\S]*?(?:<\/script\s*>|$)/gi, ' ')
     .replace(/<iframe\b[\s\S]*?(?:<\/iframe\s*>|$)/gi, ' ')
     .replace(/<object\b[\s\S]*?(?:<\/object\s*>|$)/gi, ' ')
-    .replace(/<embed\b[^>]*>/gi, ' ')
-    .replace(/<base\b[^>]*>/gi, ' ')
-    .replace(/<meta\b[^>]*>/gi, ' ')
+    .replace(/<embed\b[^>]*(?:>|$)/gi, ' ')
+    .replace(/<base\b[^>]*(?:>|$)/gi, ' ')
+    .replace(/<meta\b[^>]*(?:>|$)/gi, ' ')
     .replace(/<form\b[\s\S]*?(?:<\/form\s*>|$)/gi, ' ')
+    .replace(/<(svg|math)\b[\s\S]*?(?:<\/\1\s*>|$)/gi, ' ')
+    .replace(/<\/?(?:animate|animatetransform|animatemotion|set|use)\b[^>]*(?:>|$)/gi, ' ')
     .replace(/\bon\w{1,30}\s*=/gi, 'data-x=')
-    .replace(/(href|src|action)\s*=\s*["']?\s*(?:javascript|vbscript|data)\s*:/gi, '$1="#"')
-    .replace(/expression\s*\(/gi, '(');
+    .replace(/(href|src|action)\s*=[\s"']*(?:javascript|vbscript|data)\s*:/gi, '$1="#"')
+    .replace(/expression\s*\(/gi, '('));
 }
 
 // ── Middleware ───────────────────────────────────────────────
@@ -335,7 +413,8 @@ app.use(session({
   cookie: {
     httpOnly: true,
     sameSite: 'strict',
-    secure: process.env.HTTPS === 'true',
+    // 'auto' folgt req.secure (bei TRUST_PROXY auch hinter Reverse-Proxy), HTTPS=true erzwingt Secure.
+    secure: process.env.HTTPS === 'true' ? true : 'auto',
     maxAge: 12 * 60 * 60 * 1000,                // 12 hours of inactivity → auto-logout
   },
 }));
@@ -354,8 +433,28 @@ const updateLastActive = (() => {
   };
 })();
 
+// Prepared lazy: bleibt auch nach einem Backup-Restore gueltig (gleiche Verbindung).
+// Sitzungsbindung an den Passwort-Hash: Passwortwechsel/-reset macht alle aelteren
+// Sitzungen des Kontos ungueltig.
+const pwFingerprint = (hash) => require('crypto').createHash('sha256').update(String(hash)).digest('hex');
+let sessionUserExistsStmt = null;
 const requireAuth = (req, res, next) => {
   if (!req.session.uid) return res.status(401).json({ error: 'Nicht angemeldet' });
+  let userExists;
+  try {
+    if (!sessionUserExistsStmt) sessionUserExistsStmt = db.prepare('SELECT password_hash FROM users WHERE id = ?');
+    userExists = sessionUserExistsStmt.get(req.session.uid);
+  } catch (err) {
+    console.error('[auth] Benutzerpruefung fehlgeschlagen:', err && err.message);
+    return res.status(500).json({ error: 'Interner Serverfehler' });
+  }
+  if (!userExists) {
+    // Konto seit dem Login geloescht: veraltete Sitzung ungueltig machen.
+    return req.session.destroy(() => res.status(401).json({ error: 'Nicht angemeldet' }));
+  }
+  if (!req.session.pwv || req.session.pwv !== pwFingerprint(userExists.password_hash)) {
+    return req.session.destroy(() => res.status(401).json({ error: 'Nicht angemeldet' }));
+  }
   updateLastActive(req.session.uid);
   next();
 };
@@ -421,6 +520,7 @@ app.post(`${A}/login`, (req, res) => {
   req.session.regenerate(err => {
     if (err) return res.status(500).json({ error: 'Sitzungsfehler' });
     req.session.uid = u.id;
+    req.session.pwv = pwFingerprint(u.password_hash);
     res.json({ id: u.id, username: u.username, role: u.role });
   });
 });
@@ -460,13 +560,15 @@ app.put(`${A}/password`, requireAuth, (req, res) => {
     recordPwChange(req.session.uid);
     return res.status(400).json({ error: 'Aktuelles Passwort falsch' });
   }
-  db.prepare('UPDATE users SET password_hash=? WHERE id=?').run(bcrypt.hashSync(newPw, BCRYPT_ROUNDS), req.session.uid);
+  const newHash = bcrypt.hashSync(newPw, BCRYPT_ROUNDS);
+  db.prepare('UPDATE users SET password_hash=? WHERE id=?').run(newHash, req.session.uid);
   recordPwChange(req.session.uid);
   // Rotate session so any stolen session cookie is invalidated
   const savedUid = req.session.uid;
   req.session.regenerate(err => {
     if (err) return res.status(500).json({ error: 'Sitzungsfehler' });
     req.session.uid = savedUid;
+    req.session.pwv = pwFingerprint(newHash);
     res.json({ ok: true });
   });
 });
@@ -854,6 +956,7 @@ function handleItemUpdate(req, res, ref) {
   const { title, description, done, result, resultDate, isTodo, snoozedUntil, dueDate, isPrivate, scope, utcOffsetMinutes } = body;
   if (title !== undefined && String(title).length > MAX_TITLE) return res.status(400).json({ error: 'Titel zu lang' });
   if (description !== undefined && String(description).length > MAX_DESC) return res.status(400).json({ error: 'Beschreibung zu lang' });
+  if (result !== undefined && String(result).length > MAX_DESC) return res.status(400).json({ error: 'Ergebnis zu lang' });
   if (snoozedUntil !== undefined && !isValidDate(snoozedUntil)) return res.status(400).json({ error: 'Ungültiges Schlafen-bis-Datum' });
   if (dueDate !== undefined && !isValidDate(dueDate)) return res.status(400).json({ error: 'Ungültiges Fälligkeitsdatum' });
   if (resultDate !== undefined && !isValidDate(resultDate)) return res.status(400).json({ error: 'Ungültiges Ergebnis-Datum' });
@@ -2697,7 +2800,7 @@ app.get(`${A}/attachments/download/:id`, requireAuth, (req, res) => {
   // Force safe content-type to prevent content-sniffing attacks; 'attachment' disposition already mitigates most risk
   const safeMime = /^[\w\-]+\/[\w\-+.]+$/.test(a.mime_type) ? a.mime_type : 'application/octet-stream';
   res.setHeader('Content-Type', safeMime);
-  res.sendFile(filePath);
+  res.sendFile(filePath, { dotfiles: 'allow' });
 });
 
 // List

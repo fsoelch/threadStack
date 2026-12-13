@@ -117,10 +117,8 @@ test('restoreFromFile: nach Commit erkannte FK-Verletzung wird automatisch zurü
   const dir = tempDir();
   t.after(() => cleanup(dir));
 
-  // Live-Schema hat zusätzlich eine "assignments"-Tabelle mit FK auf todos(id),
-  // die im Restore-Quellfile NICHT existiert (simuliert eine ältere/kleinere
-  // Sicherung) - nach dem Kopieren der todos-Tabelle zeigt assignments auf
-  // nicht mehr existierende todo-IDs => foreign_key_check schlägt an.
+  // Die Sicherung hat dasselbe Schema, enthält aber eine ungültige
+  // Fremdschlüsselreferenz, die nach dem Kopieren erkannt werden muss.
   const liveDb = new Database(path.join(dir, 'live.db'));
   liveDb.exec(REQUIRED_SCHEMA);
   liveDb.exec(`CREATE TABLE assignments (id TEXT PRIMARY KEY, todo_id TEXT NOT NULL REFERENCES todos(id));`);
@@ -131,9 +129,12 @@ test('restoreFromFile: nach Commit erkannte FK-Verletzung wird automatisch zurü
   const backupsDir = path.join(dir, 'backups');
   const sourcePath = path.join(dir, 'restore-source.sqlite');
   const srcDb = new Database(sourcePath);
-  srcDb.exec(REQUIRED_SCHEMA); // KEIN assignments hier
+  srcDb.exec(REQUIRED_SCHEMA);
+  srcDb.exec('CREATE TABLE assignments (id TEXT PRIMARY KEY, todo_id TEXT NOT NULL REFERENCES todos(id));');
+  srcDb.pragma('foreign_keys = OFF');
   srcDb.prepare("INSERT INTO users VALUES ('u1','aus-backup')").run();
   srcDb.prepare("INSERT INTO todos VALUES ('t-other','Anderes Todo')").run();
+  srcDb.prepare("INSERT INTO assignments VALUES ('a1','fehlendes-todo')").run();
   srcDb.close();
 
   let rebuildCalls = 0;
@@ -169,8 +170,11 @@ test('restoreFromFile: schlaegt der Revert-VERSUCH selbst fehl (z.B. Backup-Date
   const backupsDir = path.join(dir, 'backups');
   const sourcePath = path.join(dir, 'restore-source.sqlite');
   const srcDb = new Database(sourcePath);
-  srcDb.exec(REQUIRED_SCHEMA); // KEIN assignments hier -> FK-Verletzung nach Commit
+  srcDb.exec(REQUIRED_SCHEMA);
+  srcDb.exec('CREATE TABLE assignments (id TEXT PRIMARY KEY, todo_id TEXT NOT NULL REFERENCES todos(id));');
+  srcDb.pragma('foreign_keys = OFF');
   srcDb.prepare("INSERT INTO users VALUES ('u1','aus-backup')").run();
+  srcDb.prepare("INSERT INTO assignments VALUES ('a1','fehlendes-todo')").run();
   srcDb.close();
 
   // Simuliert einen Revert-VERSUCH, der selbst scheitert: das zweite ATTACH
@@ -206,7 +210,23 @@ test('restoreFromFile: schlaegt der Revert-VERSUCH selbst fehl (z.B. Backup-Date
 });
 
 
-test('restoreFromFile: kopiert nur Tabellen, die in Live-Schema UND Quelle existieren (keine Fremdtabellen-Injektion)', async (t) => {
+test('restoreFromFile: lehnt eine fehlende Live-Tabelle ab und belässt den gesamten Bestand', async (t) => {
+  const dir = tempDir();
+  t.after(() => cleanup(dir));
+  const liveDb = new Database(path.join(dir, 'live.db'));
+  liveDb.exec(REQUIRED_SCHEMA);
+  liveDb.exec('CREATE TABLE private_items (id TEXT PRIMARY KEY, secret TEXT)');
+  liveDb.prepare("INSERT INTO users VALUES ('u1','live')").run();
+  liveDb.prepare("INSERT INTO private_items VALUES ('p1','original')").run();
+  const sourcePath = path.join(dir, 'restore-source.sqlite');
+  makeValidBackupFile(sourcePath, { userTitle: 'aus-backup' });
+  await assert.rejects(restoreFromFile(liveDb, { sourcePath, backupsDir: path.join(dir, 'backups'), rebuildSearchIndex: () => {} }), RestoreValidationError);
+  assert.equal(liveDb.prepare('SELECT username FROM users WHERE id=?').get('u1').username, 'live');
+  assert.equal(liveDb.prepare('SELECT secret FROM private_items WHERE id=?').get('p1').secret, 'original');
+  liveDb.close();
+});
+
+test('restoreFromFile: lehnt unbekannte Tabellen ab und verändert Live-Daten nicht', async (t) => {
   const dir = tempDir();
   t.after(() => cleanup(dir));
   const liveDb = new Database(path.join(dir, 'live.db'));
@@ -222,10 +242,11 @@ test('restoreFromFile: kopiert nur Tabellen, die in Live-Schema UND Quelle exist
   srcDb.prepare("INSERT INTO users VALUES ('u1','aus-backup')").run();
   srcDb.close();
 
-  await restoreFromFile(liveDb, { sourcePath, backupsDir, rebuildSearchIndex: () => {} });
+  await assert.rejects(restoreFromFile(liveDb, { sourcePath, backupsDir, rebuildSearchIndex: () => {} }), RestoreValidationError);
 
   const evilExists = liveDb.prepare("SELECT name FROM sqlite_master WHERE type='table' AND name='evil_table'").get();
   assert.equal(evilExists, undefined);
+  assert.equal(liveDb.prepare('SELECT username FROM users WHERE id=?').get('u1').username, 'live');
 });
 
 test('restoreFromFile: werfende Nachbearbeitung/Reparatur (Hook) -> Revert, dbState reverted, Bestand wie vor dem Restore', async (t) => {

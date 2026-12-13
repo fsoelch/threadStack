@@ -5,6 +5,14 @@ metadata:
   type: project
 ---
 
+UPDATE 2026-11-29: Der Offline-Modus Stufe 1 ist inzwischen UMGESETZT (OfflineOutbox,
+OfflineSnapshotStore, OfflineGating.swift). Die Regeln stehen zentral in OfflineGating:
+Neuanlage (Todo/Thema/Zwischenstand) geht offline, Bearbeiten/Verwerfen nur fuer lokale
+`local-`-Eintraege, alle anderen Server-Aktionen (Erledigen, Teilen, Verschieben, Loeschen
+bestehender Eintraege usw.) sind offline und fuer lokale Eintraege gesperrt
+(`OfflineError.pendingNotSynced`). Neue Aktionen in Akzeptanzkriterien auf diese Regeln
+abbilden. Die Punkte unten zu "kein lokaler Cache" sind damit historisch.
+
 Stand 2026-11-15 (Offline-Modus-Analyse) - vor Wiederverwendung am Code verifizieren:
 
 - Die App hat KEINE eigene "Idee"/Inbox-Entitaet. "Ideen festhalten" landet fachlich

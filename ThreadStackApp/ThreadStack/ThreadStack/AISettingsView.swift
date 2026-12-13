@@ -120,6 +120,10 @@ struct AISettingsView: View {
                     get: { features.descriptionSummaryOn },
                     set: { features.description_summary = $0 }
                 ))
+                Toggle("Nächster Schritt aus Zwischenständen", isOn: Binding(
+                    get: { features.nextStepProposalOn },
+                    set: { features.next_step_proposal = $0 }
+                ))
             }
 
             Section("Budget & Bestätigung") {
@@ -212,6 +216,7 @@ struct AISettingsView: View {
                 "link_summary":  features.linkSummaryOn,
                 "progress_summary":    features.progressSummaryOn,
                 "description_summary": features.descriptionSummaryOn,
+                "next_step_proposal": features.nextStepProposalOn,
             ],
             "drift_days": driftDays,
             "theme_tag_threshold": themeThreshold,

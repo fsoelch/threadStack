@@ -115,3 +115,5 @@
   zwischendurch, ist kein Hang. Nur SummaryAPITests-Baseline-Fehler trat auf.
 - Lokale Snooze-Erinnerung fuer Offline-Todos (NotificationScheduler-Singleton) ist
   nicht unit-getestet - nur Code-Review/manuell pruefbar.
+
+- [Verlinkung Pruefhinweise](verlinkung_pruefhinweise.md) — API-Vertrag, Migrationsprobe, Text-Paritaet, bekannter Flake

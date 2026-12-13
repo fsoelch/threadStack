@@ -132,6 +132,39 @@ test('enqueue + drain: erfolgreicher Lauf setzt Status zurück auf null, ruft ai
   scheduler.stop();
 });
 
+test('Scheduler bearbeitet einen anderen Nutzer trotz blockiertem Job und begrenzt parallele Jobs pro Nutzer', async (t) => {
+  const { db, agent, userId } = await setup(t);
+  const secondUser = 'scheduler-test-user';
+  db.prepare('INSERT INTO users(id,username,password_hash,role,created_at) VALUES (?,?,?,?,?)')
+    .run(secondUser, 'scheduler-user', 'not-a-login-hash', 'user', new Date().toISOString());
+  const one = await agent.post('/api/todos').send({ title: 'A1', description: LONG_DESC });
+  const two = await agent.post('/api/todos').send({ title: 'A2', description: LONG_DESC });
+  const three = await agent.post('/api/todos').send({ title: 'B', description: LONG_DESC });
+  db.prepare('UPDATE todos SET user_id=? WHERE id=?').run(secondUser, three.body.id);
+  let release;
+  const gate = new Promise(resolve => { release = resolve; });
+  let started;
+  const start = new Promise(resolve => { started = resolve; });
+  const calls = [];
+  const ai = makeMockAi({ summarizeDescription: async ({ userId: uid }) => {
+    calls.push(uid);
+    if (uid === userId && calls.filter(id => id === userId).length === 1) { started(); await gate; }
+  } });
+  const scheduler = createSummaryScheduler({ db, encryptionKey: Buffer.alloc(32), ai });
+  t.after(() => { release(); scheduler.stop(); });
+  for (const [uid, id] of [[userId, one.body.id], [userId, two.body.id], [secondUser, three.body.id]]) {
+    assert.equal(scheduler.enqueue({ userId: uid, kind: 'description', refType: 'todo', refId: id, reason: 'updated' }), true);
+  }
+  const draining = scheduler.drain();
+  await start;
+  for (let i = 0; i < 100 && !calls.includes(secondUser); i++) await new Promise(resolve => setTimeout(resolve, 1));
+  assert.ok(calls.includes(secondUser), 'der zweite Nutzer darf nicht warten müssen');
+  assert.equal(calls.filter(id => id === userId).length, 1, 'pro Nutzer darf höchstens ein Auftrag laufen');
+  release();
+  await draining;
+  assert.equal(calls.filter(id => id === userId).length, 2);
+});
+
 test('enqueue: mehrfaches Enqueue desselben Schlüssels wird gecoalesced (kein zweiter Job)', async (t) => {
   const { db, agent, userId } = await setup(t);
   const todo = await agent.post('/api/todos').send({ title: 'T', description: LONG_DESC });

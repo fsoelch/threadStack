@@ -122,6 +122,10 @@ fehlerfrei kompilieren und trotzdem zur Laufzeit tot sind.
   DETERMINISTISCH auch isoliert auf der Basis fehl (dieselbe Zeile 276, Exit 65).
   `GraphPositionSyncTests` (retries.../mergesRepeated...) sind isoliert gruen und
   fallen nur im Volllauf unter Last (Polling `waitUntil` mit 3-s-Timeout) — Flake.
+  `-only-testing:ThreadStackTests/<Dateiname>` laeuft STILL mit 0 Tests und
+  `** TEST SUCCEEDED **` — Swift-Testing-Filter brauchen die Suite-STRUCT-Namen
+  (`grep "^struct .*Tests"`). In zsh die Filter als Array (`O+=(...)`, `"${O[@]}"`)
+  uebergeben, sonst "Unknown build action". Immer `totalTestCount` im xcresult pruefen.
   Gegenprobe: temporaeren Worktree der Basis im Scratchpad + `-only-testing:` mit
   eigenem `-derivedDataPath` (erster Build ~6 min).
 
@@ -170,3 +174,11 @@ fehlerfrei kompilieren und trotzdem zur Laufzeit tot sind.
   wurde als `pendingProgressEntry` nachgebaut (Excerpt-280-Logik) — darauf achten.
 
 Siehe auch [[threadstack-review-konventionen]] und [[threadstack-testmuster]].
+
+- **Item-Aktionen pro Zeilen-View kopiert (Verlinkung I3, 2026-11-30):** `TopicRowView` und
+  `TodoRowView` bekamen je einen identischen ~70-Zeilen-Block (requestComplete/Reopen, delete(scope),
+  unlink, handleLinkError, applyScope), dazu je ein Listen-Loeschpfad in MeetingDetailView/TodosView
+  mit derselben Fehler+Reload-Logik als Closure. Bei neuen Aktionen fuer Themen UND ToDos immer
+  nach diesem Zeilen-Zwilling suchen. Ebenso: Erinnerungs-"schedule-oder-cancel" existiert in
+  AppState (Offline-Quittung) und wurde in beide Formulare kopiert; `DueBadgeView.status` kopiert
+  `TodoItem.dueStatus`; `yyyy-MM-dd`-parse/format liegt 3x als private static vor.

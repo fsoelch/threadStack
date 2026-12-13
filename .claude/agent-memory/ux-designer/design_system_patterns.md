@@ -82,3 +82,11 @@ Objekt zu benennen).
 - Kontakt-Sheets nutzen je `@State isOffline` + `isTransportFailure(error)` (Extensions.swift) + "Erneut versuchen" - lokales Muster pro Sheet; `friendlyAssignmentErrorMessage` ist geteilt.
 - `ToastOverlayView`/`state.showToast` = transienter Hinweis; `.errorAlert` = Alert. Badges: `dueBadge` (TodosView) und `ProgressBadgeView` (Icon+Text-Capsule, Farbe nie allein) sind Vorbild fuer Status-Badges.
 - Abmelden existiert doppelt (ContentView macOS-Menue ~79 und iOS menuButton ~228), beide `Task { try? await state.logout() }` - jede Logout-Aenderung (Warnung) muss beide Stellen treffen. iOS: NavigationSplitView + `.refreshable`; macOS: Sidebar-Kopf mit Refresh-Button.
+
+## Dialog-Bausteine fuer Mehrfachwahl (entdeckt 2026-11-29, Verlinkungs-Entwurf)
+
+- `genericConfirm` kennt nur ZWEI Buttons (Abbrechen/Bestaetigen, `#confirm-dialog .confirm-actions` children[0]/[1]). Drei-Wege-Abfragen ("ueberall / nur hier / abbrechen") = diesen Dialog um optionalen dritten Button erweitern (`genericChoice`), kein neues Modal. iOS-Pendant: `.confirmationDialog`.
+- Teilen/Verschieben/Ergebnis haben je ein eigenes Modal: `share-modal`, `move-modal` (Ziel-`<select>`, Label noch "Persoenliche Todos" statt "Meine ToDos"), `complete-modal`; iOS `ShareTopicSheet`, `MoveItemSheet`, `CompleteSheet` (HelperViews.swift), geteilte Zeile `MeetingSelectionRow`. Neue Ziel-Auswahl-Dialoge dieselbe Zeile/Struktur nutzen.
+- Item-Beziehungsanzeige heute: `.topic-group-chips`/`.topic-group-chip` (app.js ~2705) - nur Themen, `<span onclick>` (nicht tastaturbedienbar). Bei Ersatz echte Buttons.
+- Web-Hilfetexte stehen in index.html (Hilfe-Modal ~3300-3450); bei Konzeptaenderung dort mitpflegen.
+- Lastenheft-Eintrag des requirements-engineer steht bei isoliertem Lauf am Dokumentende direkt vor `<w:sectPr>`; neue `<w:p>` per Python vor dem letzten `<w:sectPr` einfuegen.

@@ -33,7 +33,8 @@
 - [Kontakte / Ansprechpartner](domain_contacts.md) — minimales Datenmodell, kein Zwischenstand/Anhang/Stack, bekannte Web-vs-iOS-Divergenz
 - [Zwischenstand-Mechanik](domain_progress_mechanik.md) — konkrete Limits/Paging/Ownership-Regeln fuer "gleiche Bedienung wie bei ToDos"; `topics` hat kein user_id
 - [Momentum (Streak/Erledigt-Moment/Wochen-Rueckblick)](domain_momentum.md) — "Thema" bei Meilensteinen ist ein atomares `topics`-Objekt ohne Kind-Todos; Modulname bewusst `momentum` statt `progress` wegen Namenskollision
-- [iOS-Offline/Sync-Fakten](domain_ios_offline.md) — keine "Idee"-Entitaet, kein lokaler Cache, fehlende Idempotenz/Konflikterkennung am Server, Lastenheft Kap. 6
+- [iOS-Offline/Sync-Fakten](domain_ios_offline.md) — Offline Stufe 1 umgesetzt (OfflineGating-Regeln), keine "Idee"-Entitaet, Lastenheft Kap. 6
+- [Verlinkung/Teilen/Verschieben](domain_verlinkung.md) — drei Mechanismen (group_id-Teilen, is_todo, Umwandeln), was jeweils synchron bleibt bzw. verloren geht
 - [DB-Backup/Restore (Admin)](domain_backup.md) — Abgrenzung zum bestehenden Pro-Nutzer-Export-Feature; Referenz-Scheduler-Muster aus ai/jobs.js fuer "zu Uhrzeit X automatisch"
 
 ## Lastenheft-Pflege

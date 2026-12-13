@@ -211,3 +211,20 @@ test('doLogout() zeigt den Login-Screen OHNE den Sitzungsende-Hinweis (bewusster
   assert.equal(document.getElementById('login-screen').style.display, 'flex');
   assert.equal(document.getElementById('login-session-expired').style.display, 'none');
 });
+
+test('Passwortwechsel macht andere Sitzungen desselben Kontos ungültig', async (t) => {
+  const assert = require('node:assert/strict');
+  const request = require('supertest');
+  const { setupEnv, loadServer, login, ensureTestAdmin, cleanup, REPO_ROOT } = require('./helpers');
+  const dir = setupEnv();
+  const { app, db } = loadServer(REPO_ROOT);
+  t.after(() => cleanup(dir));
+  const admin = ensureTestAdmin(db);
+  const first = await login(request, app, admin.username, admin.password);
+  const second = await login(request, app, admin.username, admin.password);
+  assert.equal((await first.get('/api/me')).status, 200);
+  const change = await second.put('/api/password').send({ current: admin.password, next: 'NeuesPasswort-12345' });
+  assert.equal(change.status, 200, JSON.stringify(change.body));
+  assert.equal((await second.get('/api/me')).status, 200, 'die ändernde Sitzung bleibt gültig');
+  assert.equal((await first.get('/api/me')).status, 401, 'die andere Sitzung wird ungültig');
+});

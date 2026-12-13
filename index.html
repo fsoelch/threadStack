@@ -2460,10 +2460,6 @@ details.more-details-native .form-group:last-child { margin-bottom:.5rem; }
     <div class="modal-body">
       <p id="share-modal-info" style="font-size:.875rem;color:var(--text-muted);margin-bottom:1rem;line-height:1.55"></p>
       <div id="link-empty" role="status" style="display:none;font-size:.875rem;margin-bottom:1rem"></div>
-      <fieldset class="link-fieldset" id="link-target-fieldset">
-        <legend data-links-text="legendTarget"></legend>
-        <div id="link-target-list"></div>
-      </fieldset>
       <fieldset class="link-fieldset" id="link-mode-fieldset">
         <legend data-links-text="legendMode"></legend>
         <label class="link-option">
@@ -2477,6 +2473,10 @@ details.more-details-native .form-group:last-child { margin-bottom:.5rem; }
           <span class="link-option-text"><strong data-links-text="modeLinkedTitle"></strong>
             <span class="link-option-desc" data-links-text="modeLinkedDescription"></span></span>
         </label>
+      </fieldset>
+      <fieldset class="link-fieldset" id="link-target-fieldset">
+        <legend data-links-text="legendTarget"></legend>
+        <div id="link-target-list"></div>
       </fieldset>
       <div id="link-private-box" class="link-private-box" style="display:none">
         <span aria-hidden="true">⚠</span> <span id="link-private-text"></span>

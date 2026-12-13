@@ -142,6 +142,7 @@ struct ProgressTimelineView<Composer: View, Reentry: View>: View {
     let refId: String
     @ObservedObject var store: ProgressStore
     @EnvironmentObject var offline: OfflineStatusStore
+    @EnvironmentObject var appState: AppState
     /// Rohes HTML der Beschreibung des zugehörigen Todos/Themas — wird
     /// unverändert an `ProgressEntryEditorSheet` durchgereicht (Kontextzeile
     /// beim Bearbeiten eines Zwischenstands, siehe dortige Doku). `nil`
@@ -164,6 +165,10 @@ struct ProgressTimelineView<Composer: View, Reentry: View>: View {
     @State private var discardRequest: OfflineDiscardRequest?
     @State private var deleteErrorText: String?
     @State private var expandedEntryIds: Set<String> = []
+    @State private var nextStepProposal: NextStepProposal?
+    @State private var proposalError: String?
+    @State private var confirmProposalCost = false
+    @State private var proposalRequestId = UUID()
 
     init(refType: String, refId: String, store: ProgressStore, descriptionHTML: String? = nil,
          showNextStep: Bool = true,
@@ -204,7 +209,19 @@ struct ProgressTimelineView<Composer: View, Reentry: View>: View {
             // (6) Verlauf — Lade-/Fehleranzeige oder Einträge, je nach Zustand.
             historySection(pending: pending)
         }
-        .task { await loadIfNeeded() }
+        .alert("KI-Kosten bestätigen", isPresented: $confirmProposalCost) {
+            Button("Fortfahren") { Task { await retryProposal(confirmed: true) } }
+            Button("Abbrechen", role: .cancel) { }
+        } message: {
+            Text("Für die Erzeugung können KI-Kosten anfallen.")
+        }
+        .task { await loadIfNeeded(); await refreshProposal() }
+        .onChange(of: store.detail(refType: refType, refId: refId)?.entries.first?.id) { _, newValue in
+            if newValue != nil { Task { await refreshProposal() } }
+        }
+        .onChange(of: offline.isOffline) { _, isOffline in
+            if !isOffline { Task { await refreshProposal() } }
+        }
         .reloadWhenBackOnline(hasContent: store.detail(refType: refType, refId: refId) != nil) {
             guard OfflineGating.shouldLoadHistory(refId: refId),
                   case .failed = store.state(refType: refType, refId: refId) else { return }
@@ -310,6 +327,7 @@ struct ProgressTimelineView<Composer: View, Reentry: View>: View {
         if showNextStep, let detail = store.detail(refType: refType, refId: refId) {
             VStack(alignment: .leading, spacing: 16) {
                 nextStepSection(detail: detail)
+                proposalSection(detail: detail)
             }
         }
     }
@@ -389,6 +407,86 @@ struct ProgressTimelineView<Composer: View, Reentry: View>: View {
             .buttonStyle(.plain)
             .offlineGated(OfflineGating.serverActionDisabledReason(id: refId, isOffline: offline.isOffline))
             .accessibilityLabel("Nächsten Schritt bearbeiten")
+        }
+    }
+
+    @ViewBuilder
+    private func proposalSection(detail: ProgressDetail) -> some View {
+        if let proposal = nextStepProposal {
+            if proposal.status == "pending" {
+                ProgressView("KI-Vorschlag wird erstellt …")
+            } else if proposal.status == "ready", let text = proposal.text, let version = proposal.sourceVersion, let proposalId = proposal.proposalId {
+                VStack(alignment: .leading, spacing: 8) {
+                    Text("KI-Vorschlag: \(text)").scaledFont(.subheadline)
+                    HStack {
+                        Button("Übernehmen") { Task { await actOnProposal("accept", version: version, proposalId: proposalId, detail: detail) } }
+                        Button("Verwerfen") { Task { await actOnProposal("dismiss", version: version, proposalId: proposalId, detail: detail) } }
+                    }
+                    .disabledWhenOfflineCompact(offline.isOffline)
+                }
+            } else if proposal.status == "error" || proposal.status == "stale" {
+                VStack(alignment: .leading) {
+                    Text(proposal.status == "stale" ? "Der KI-Vorschlag ist nicht mehr aktuell." : proposal.errorCode == "confirmation_required" ? "Für den KI-Vorschlag ist eine Kostenbestätigung erforderlich." : "KI-Vorschlag konnte nicht erstellt werden.")
+                        .scaledFont(.footnote).foregroundStyle(.secondary)
+                    Button("Erneut versuchen") {
+                        if proposal.errorCode == "confirmation_required" { confirmProposalCost = true }
+                        else { Task { await retryProposal(confirmed: false) } }
+                    }
+                    .disabledWhenOfflineCompact(offline.isOffline)
+                }
+            }
+        }
+        if let proposalError {
+            VStack(alignment: .leading) {
+                Text(proposalError).scaledFont(.footnote).foregroundStyle(.secondary)
+                Button("Erneut laden") { Task { await refreshProposal() } }
+                    .disabledWhenOfflineCompact(offline.isOffline)
+            }
+        }
+    }
+
+    private func refreshProposal() async {
+        guard showNextStep, !offline.isOffline, !isLocalRef else { return }
+        let requestId = UUID()
+        proposalRequestId = requestId
+        do {
+            for _ in 0..<15 {
+                if Task.isCancelled || proposalRequestId != requestId { return }
+                let result = try await appState.loadNextStepProposal(refType: refType, refId: refId)
+                if proposalRequestId != requestId { return }
+                nextStepProposal = result
+                proposalError = nil
+                if result?.status != "pending" { return }
+                try await Task.sleep(for: .seconds(2))
+            }
+            if proposalRequestId == requestId {
+                nextStepProposal = nil
+                proposalError = "Der KI-Vorschlag wird noch erstellt. Bitte erneut laden."
+            }
+        } catch {
+            if !Task.isCancelled && proposalRequestId == requestId { proposalError = "KI-Vorschlag konnte nicht geladen werden." }
+        }
+    }
+
+    private func retryProposal(confirmed: Bool) async {
+        do {
+            try await appState.regenerateNextStepProposal(refType: refType, refId: refId, confirmed: confirmed)
+            proposalError = nil
+            await refreshProposal()
+        } catch { proposalError = "KI-Vorschlag konnte nicht erneut erzeugt werden." }
+    }
+
+    private func actOnProposal(_ action: String, version: String, proposalId: String, detail: ProgressDetail) async {
+        proposalRequestId = UUID()
+        do {
+            try await appState.actOnNextStepProposal(refType: refType, refId: refId, action: action,
+                                                    sourceVersion: version, proposalId: proposalId, expectedNextStep: detail.nextStep)
+            nextStepProposal = nil
+            proposalError = nil
+            await store.load(refType: refType, refId: refId, limit: ProgressTimelineConfig.embeddedPageSize)
+        } catch {
+            proposalError = "Der Vorschlag konnte nicht übernommen werden. Bitte erneut versuchen."
+            await refreshProposal()
         }
     }
 

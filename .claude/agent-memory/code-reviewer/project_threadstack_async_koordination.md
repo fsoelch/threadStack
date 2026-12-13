@@ -35,4 +35,15 @@ Aufrufstelle neu; Tests decken das Teilen, aber selten das Neu-Starten nach Abbr
   update/delete-Methode kopiert; "Sitzung uebernehmen" (userDidAuthenticate + currentUser + activate)
   je Boot-/Unlock-/Login-Pfad mit unterschiedlicher Fehlerpolitik (`try?` vs. throw).
 - Toast-Tests, die `contains(A) || contains(B)` akzeptieren, belegen den Abschluss-Toast nicht.
+- AppState-Integration Verlinkung (I2, 2026-11): wiederkehrend (a) "GET /meetings + GET /todos + OfflineOverlay.merge"
+  als 3.-4. Inline-Kopie (moveTopic/moveTodo) statt Helfer; (b) neuer privater Response-Typ neben bestehendem
+  (`CompleteMutationResponse`) -> Altkommentar zeigt auf toten Typ; (c) Capability doppelt ermittelt (eigener
+  GET in AppState + nie gelesene Property in `OfflineSyncAPI`); (d) Test-Seam `UserDefaults = .standard` als Default
+  -> alle Suites ohne Injektion schreiben in den echten Host; (e) neue Notification-Pfade, die den alten
+  Ack-Pfad (`offlineChangeAcknowledged`) nicht mitziehen; (f) Doku "Nur im Speicher" ueberlebt Persistenz-Nachbesserung.
+  `nonisolated static func` auf Typen mit MainActor-Default-Isolation -> Swift-6-Warnung, im Log greppen.
+  Re-Review-Falle: Nachbesserungen "lokal patchen statt Reload" aendern still den ALT-Server-Pfad mit
+  (Verhalten vor dem Paket per `git show <basis>:AppState.swift` vergleichen); "Reload-Kern wirft" macht
+  Fehler nach bereits erfolgreicher Server-Aktion sichtbar. Test-Seams als `var observer` am Produktions-Singleton
+  (`NotificationScheduler.shared`) sind Projekt-akzeptiert, aber nur Niedrig melden (globaler Hook).
 Siehe auch [[threadstack-ios-konventionen]].

@@ -30,6 +30,7 @@ const FEATURE_MAX_OUTPUT_TOKENS = {
   // mit den konsumierenden Paketen (lib/summaries/) geändert werden.
   progress_summary:    200,
   description_summary: 150,
+  next_step_proposal:  150,
   test:             1,
 };
 

@@ -22,6 +22,7 @@ const DEFAULT_FEATURES = {
   // S2: ereignisgetriebene KI-Zusammenfassungen (Fortschritt/Beschreibung).
   // Default AUS wie alle anderen kostenrelevanten Features.
   progress_summary: false, description_summary: false,
+  next_step_proposal: false,
 };
 
 function loadSettings(db, userId) {
