@@ -402,6 +402,27 @@ test('PUT info-blocks/reorder: schreibt Positionen nur für Blöcke der Rubrik, 
   assert.equal(catBBlocks.length, 1, 'andere Rubrik bleibt unangetastet');
 });
 
+test('reorder begrenzt Eingaben und dedupliziert IDs ohne wiederholte Updates', async (t) => {
+  const { app, db, dir } = buildTestApp();
+  t.after(() => cleanup(dir));
+  makeContact(db, { id: 'c1' });
+  const agent = await loginAgent(app);
+  const categoryId = await firstCategoryId(agent);
+  const first = await agent.post('/api/contacts/c1/info-blocks').send({ categoryId, body: '<p>1</p>' });
+  const second = await agent.post('/api/contacts/c1/info-blocks').send({ categoryId, body: '<p>2</p>' });
+  const id1 = first.body.block.id, id2 = second.body.block.id;
+  const reordered = await agent.put('/api/contacts/c1/info-blocks/reorder').send({ categoryId, orderedIds: [id2, id2, id1] });
+  assert.equal(reordered.status, 200);
+  assert.deepEqual(reordered.body.blocks.map(b => b.id), [id2, id1]);
+  assert.deepEqual(reordered.body.blocks.map(b => b.sortOrder), [0, 1]);
+  const oversized = await agent.put('/api/contacts/c1/info-blocks/reorder').send({ categoryId, orderedIds: Array(51).fill(id1) });
+  assert.equal(oversized.status, 400);
+  const contactsOversized = await agent.put('/api/contacts/reorder').send({ ids: Array(1001).fill('c1') });
+  assert.equal(contactsOversized.status, 400);
+  const after = await agent.get('/api/contacts/c1/info-blocks');
+  assert.deepEqual(after.body.blocks.map(b => b.id), [id2, id1]);
+});
+
 test('Legacy-description-Shim: description auf einem Kontakt erscheint als is_legacy_description-Block', async (t) => {
   const { app, dir } = buildTestApp();
   t.after(() => cleanup(dir));

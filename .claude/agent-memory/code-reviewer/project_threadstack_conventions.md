@@ -106,4 +106,9 @@ greppen:
   dessen Statement eingeschoben (z.B. `${A}/sync` unter den Archiv-Kommentar). Bei
   jedem server.js-Diff die Einfuegestelle mit Kontext lesen.
 
+- **Upload-Dateien nach Commit loeschen** (path.resolve + startsWith(root+sep) + unlinkSync)
+  existiert mehrfach: server.js `DELETE /attachments/:id`, lib/archive/routes.js (Purge,
+  loggt Fehler), seit B5 `removeStoredFiles` in server.js (schluckt still). Neue Stellen:
+  einen gemeinsamen Helfer einfordern, Log-Verhalten angleichen.
+
 Siehe auch [[threadstack-testmuster]] und [[threadstack-sqlite-table-rebuild]].

@@ -689,6 +689,25 @@ function replaceSummaryArtifact(db, { userId, feature, refType, refId, content, 
   return artifactId;
 }
 
+async function proposeNextStep({ db, userId, settings, encryptionKey, title, description, entries, confirmed }) {
+  assertActive(settings, 'next_step_proposal');
+  if (!Array.isArray(entries) || entries.length === 0) throw httpErr(400, 'Keine Fortschrittseinträge vorhanden');
+  const nonce = crypto.randomBytes(8).toString('hex');
+  const context = [
+    neutralizeMarkers(stripHtml(title || '')).slice(0, 300),
+    buildDescriptionBlock(description),
+    buildEntriesBlock(entries),
+  ].join('\n');
+  const tpl = loadPrompt('next-step-proposal');
+  const vars = { nonce, context };
+  const { raw, cost_cents } = await dispatchCall({
+    db, userId, settings, encryptionKey, feature: 'next_step_proposal', confirmed,
+    system: interpolate(tpl.system, vars), user: interpolate(tpl.user, vars),
+    maxTokens: cost.FEATURE_MAX_OUTPUT_TOKENS.next_step_proposal, json: false,
+  });
+  return { proposal: finalizeSummaryText(raw.content, 1000), cost_cents };
+}
+
 async function summarizeProgress({ db, userId, settings, encryptionKey, refType, refId, entries, sourceVersion, confirmed }) {
   assertActive(settings, 'progress_summary');
   validateRefTypeAndId(refType, refId);
@@ -882,7 +901,7 @@ module.exports = {
   suggestThemes, weeklyDigest, listDigestArchive,
   crossMeetingInsight, loadCrossMeeting, deleteCrossMeeting,
   driftDetection,
-  summarizeProgress, summarizeDescription,
+  summarizeProgress, summarizeDescription, proposeNextStep,
   // usage re-exports
   usageSummary: (db, uid, period) => usage.usageSummary(db, uid, period),
   // CLI

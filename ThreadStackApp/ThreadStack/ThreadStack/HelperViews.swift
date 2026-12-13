@@ -141,6 +141,12 @@ struct LinkItemSheet: View {
                     Text(LinkUILogic.sheetIntro(title: title))
                         .font(.footnote).foregroundStyle(.secondary)
                 }
+                if supportsLinking && !allTaken {
+                    Section(LinkUILogic.sheetModeHeader) {
+                        modeRow(.copy)
+                        modeRow(.linked)
+                    }
+                }
                 Section(supportsLinking ? LinkUILogic.sheetTargetHeader : "Meeting auswählen") {
                     if allTaken {
                         Text(supportsLinking ? LinkLogic.allPlacesTakenText : "Keine anderen Meetings vorhanden.")
@@ -150,10 +156,6 @@ struct LinkItemSheet: View {
                     }
                 }
                 if supportsLinking && !allTaken {
-                    Section(LinkUILogic.sheetModeHeader) {
-                        modeRow(.copy)
-                        modeRow(.linked)
-                    }
                     if needsPrivate {
                         Section {
                             Label(LinkUILogic.privateNotice(refType: ref.refType,

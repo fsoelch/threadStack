@@ -1,0 +1,9 @@
+{
+  "id" : "c607c2bc-3d2c-4727-bd7b-49de5b0530dd",
+  "targets" : [
+    {
+      "id" : "A27A64C5-2E98-4F75-B189-DDFF35D7A406",
+      "name" : "ThreadStack"
+    }
+  ]
+}

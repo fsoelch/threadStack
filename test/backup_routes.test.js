@@ -271,12 +271,11 @@ test('POST /restore-upload: gültige hochgeladene Datei stellt wieder her', asyn
   t.after(() => cleanup(dir));
   const agent = await loginAgent(app, 'admin1');
 
-  // Baue eine eigenständige, gültige "Backup"-Datei mit denselben Kern-Tabellen.
+  // Vollständiges Backup mit identischem Schema erzeugen, bevor es verändert wird.
   const srcPath = path.join(dir, 'upload-source.sqlite');
+  await liveDb.backup(srcPath);
   const srcDb = new Database(srcPath);
-  srcDb.exec('CREATE TABLE users (id TEXT PRIMARY KEY, username TEXT NOT NULL, role TEXT NOT NULL DEFAULT \'user\')');
-  srcDb.exec(REQUIRED_SCHEMA.replace('CREATE VIRTUAL TABLE search_index USING fts5(ref_type UNINDEXED, ref_id UNINDEXED, user_id UNINDEXED, title, body);', ''));
-  srcDb.prepare("INSERT INTO users VALUES ('admin1','admin-aus-upload','admin')").run();
+  srcDb.prepare("UPDATE users SET username='admin-aus-upload' WHERE id='admin1'").run();
   srcDb.close();
   const buf = fs.readFileSync(srcPath);
 

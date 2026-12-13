@@ -5414,9 +5414,9 @@ function openItemLinkModal(refType, refId) {
   document.getElementById('share-save-btn').disabled = true;
   renderLinkTargets();
   document.getElementById('share-modal').style.display = 'flex';
-  const first = document.querySelector('#link-target-list input[name="link-target"]:not(:disabled)');
+  const first = document.querySelector('#link-mode-fieldset input[name="link-mode"]:not(:disabled)');
   setTimeout(() => {
-    const el = first || document.querySelector('#share-modal .modal-close');
+    const el = first && first.closest('fieldset').style.display !== 'none' ? first : document.querySelector('#share-modal .modal-close');
     if (el) el.focus();
   }, 30);
 }
@@ -5907,6 +5907,7 @@ const AI_FEATURE_LABELS = {
   link_summary:  'Link-Zusammenfassung',
   progress_summary:    'Fortschritts-Zusammenfassung',
   description_summary: 'Beschreibungs-Zusammenfassung',
+  next_step_proposal:  'Nächster Schritt aus Zwischenständen',
 };
 
 const AI_MODEL_DEFAULTS = {

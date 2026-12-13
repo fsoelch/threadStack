@@ -211,6 +211,35 @@ test('safeFetchPage: Erfolgsfälle gegen lokalen Test-Server (allowLoopbackForTe
   });
 });
 
+test('safeFetchPage schließt offene Redirect- und Fehlerantworten', async () => {
+  for (const status of [302, 500]) {
+    let resolveClosed;
+    const closed = new Promise(resolve => { resolveClosed = resolve; });
+    const { url, close } = await startServer((req, res) => {
+      if (req.url === '/target') {
+        res.writeHead(200, { 'Content-Type': 'text/html' });
+        res.end('Ziel');
+        return;
+      }
+      res.on('close', resolveClosed);
+      res.writeHead(status, status === 302 ? { Location: '/target' } : {});
+      res.write('unvollständiger Antwortkörper');
+    });
+    try {
+      if (status === 302) {
+        const result = await safeFetchPage(`${url}/start`, { allowLoopbackForTest: true });
+        assert.equal(result.status, 200);
+      } else {
+        await expectCode(safeFetchPage(`${url}/start`, { allowLoopbackForTest: true }), 'fetch_http_error');
+      }
+      let timer;
+      try {
+        await Promise.race([closed, new Promise((_, reject) => { timer = setTimeout(() => reject(new Error('Verbindung blieb offen')), 1000); })]);
+      } finally { clearTimeout(timer); }
+    } finally { await close(); }
+  }
+});
+
 test('safeFetchPage: Redirect auf blockierte Adresse wird abgelehnt, auch wenn Start-URL erlaubt war', async (t) => {
   // Die Start-URL zeigt auf den lokalen Test-Server (127.0.0.1, nur dank
   // allowLoopbackForTest erreichbar). Der Server antwortet mit einem

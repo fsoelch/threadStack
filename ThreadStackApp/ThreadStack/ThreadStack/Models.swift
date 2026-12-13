@@ -531,8 +531,10 @@ struct AIFeatures: Codable, Equatable {
     // Schlüssel die Dekodierung nicht brechen.
     var progress_summary: Bool?
     var description_summary: Bool?
+    var next_step_proposal: Bool? = nil
     var progressSummaryOn: Bool { progress_summary ?? false }
     var descriptionSummaryOn: Bool { description_summary ?? false }
+    var nextStepProposalOn: Bool { next_step_proposal ?? false }
     static let defaults = AIFeatures(brief: true, capture: true, result_draft: true,
                                      reentry: true, theme_tagging: false, digest: false,
                                      cross_meeting: false, drift: false, link_summary: false,

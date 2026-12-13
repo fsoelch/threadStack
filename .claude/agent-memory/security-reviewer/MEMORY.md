@@ -7,7 +7,8 @@
 - [Momentum-Schreibrouten brauchen Rate-Limit von Anfang an](pattern_momentum_writes_need_rate_limit.md) — neue lib/<feature>/routes.js-Module sofort mit dem etablierten 60/10min-Profil ausstatten, nicht erst im Review nachziehen
 - [Client/Backend-Envelope-Drift](pattern_client_backend_envelope_drift.md) — Clients + Test-Mocks nehmen flache Arrays an, Backend liefert Envelopes
 - [iOS Session/Scope-Fallen](pattern_ios_session_scope_pitfalls.md) — Logout loescht Cookie nicht lokal, Renewal kann Konto wechseln, Cache-Schreiber ohne Scope-User-Check
-- [Backup-Restore Double-Fault-Falle](pattern_backup_restore_double_fault.md) — fehlschlagender Revert-Versuch wurde faelschlich als reverted:true gemeldet; os.tmpdir() fuer sensible Zwischendateien vermeiden
+- [Backup-Restore Double-Fault-Falle](pattern_backup_restore_double_fault.md) — fehlschlagender Revert-Versuch wurde faelschlich als reverted:true gemeldet; os.tmpdir() fuer sensible Zwischendateien vermeiden (2026-11-30: Links-Reparatur nach Restore wird ebenfalls still geschluckt)
+- [Guard nur am neuen Endpunkt](pattern_guard_only_on_new_endpoint.md) — Privat-Bestaetigung/Rate-Limit am neuen Endpunkt, Alt-/Alias-Pfade (move, share, Web-Notification) umgehen sie; canonicalRef nicht nutzergebunden; Proben-Rezept
 
 ## Wiederkehrende, bereits etablierte sichere Muster (als Referenz fuer neue Endpunkte)
 

@@ -105,6 +105,24 @@ struct OfflineOutboxTests {
         #expect(again.changes.map(\.seq) == again.changes.map(\.seq).sorted())
     }
 
+    @Test func exhaustedSequenceIsQuarantinedInsteadOfCrashing() throws {
+        let (ob, store) = try make()
+        defer { store.removeAll() }
+        _ = try ob.enqueueTodo(T.todo("erhalten"))
+        let data = try #require(store.read(scopeKey: T.scope.key, fileName: "outbox"))
+        var body = try #require(JSONSerialization.jsonObject(with: data) as? [String: Any])
+        var changes = try #require(body["changes"] as? [[String: Any]])
+        changes[0]["seq"] = Int64.max
+        body["changes"] = changes
+        body["nextSeq"] = Int64.max
+        try store.write(try JSONSerialization.data(withJSONObject: body), scopeKey: T.scope.key, fileName: "outbox")
+        #expect(throws: OfflineStorageError.corruptQuarantined) { try reload(store) }
+        // Datei bleibt zur Wiederherstellung erhalten; ein frischer Start ist moeglich.
+        let dir = store.baseDirectory.appendingPathComponent(UserScopedFileStore.scopeDirectoryName(forKey: T.scope.key))
+        #expect(try FileManager.default.contentsOfDirectory(atPath: dir.path).contains { $0.hasPrefix("outbox.corrupt-") })
+        #expect(try reload(store).changes.isEmpty)
+    }
+
     @Test func clientTokenGeneratedOrTakenIfValidUUID() throws {
         let (ob, store) = try make()
         defer { store.removeAll() }

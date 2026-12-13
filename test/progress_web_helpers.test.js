@@ -114,14 +114,15 @@ test('badgeHtml: Fortschritts-Badge-Markup', async (t) => {
     assert.equal(badgeHtml({ entryCount: 2, badgeLabel: '' }), '');
   });
   await t.test('normaler Zustand: 📈-Icon, badgeLabel als sichtbarer Text, sprechendes aria-label', () => {
+    const lastEntryAt = new Date(Date.now() - 3.5 * 86400000).toISOString();
     const html = badgeHtml({
-      entryCount: 5, lastEntryAt: '2026-08-20T10:00:00.000Z', badgeLabel: '5 Zwischenstände · vor 3 Tagen',
+      entryCount: 5, lastEntryAt, badgeLabel: '5 Zwischenstände · vor 3 Tagen',
       badgeEmphasis: 'normal'
     });
     assert.ok(html.includes('📈'));
     assert.ok(html.includes('progress-badge-normal'));
     assert.ok(html.includes('5 Zwischenstände · vor 3 Tagen'));
-    assert.match(html, /aria-label="Fortschritt: 5 Zwischenstände, letzter vor \d+ Tagen"/);
+    assert.ok(html.includes('aria-label="Fortschritt: 5 Zwischenstände, letzter vor 3 Tagen"'));
     assert.ok(!html.includes('länger nicht aktualisiert'));
   });
   await t.test('stale-Zustand: ⏳-Icon UND Farbklasse wechseln gemeinsam, aria-label ergänzt Hinweis', () => {

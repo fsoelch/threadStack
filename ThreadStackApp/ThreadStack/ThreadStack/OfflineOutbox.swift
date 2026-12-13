@@ -74,7 +74,13 @@ final class OfflineOutbox {
             }
         }
         let maxSeq = changes.map(\.seq).max() ?? 0
-        state = State(changes: changes, nextSeq: max(body.nextSeq, maxSeq + 1), aliases: body.aliases)
+        // Ein erschoepfter Zaehler ist keine benutzbare Outbox: Datei zur
+        // Wiederherstellung quarantaenisieren statt Schreibzugriffe dauerhaft zu blockieren.
+        guard body.nextSeq < Int64.max, maxSeq < Int64.max - 1 else {
+            try Self.quarantineOrThrow(store: store, scope: scope)
+        }
+        let nextAfterMax = maxSeq + 1
+        state = State(changes: changes, nextSeq: max(1, max(body.nextSeq, nextAfterMax)), aliases: body.aliases)
     }
 
     private static func quarantineOrThrow(store: UserScopedFileStore, scope: OfflineScope) throws -> Never {
@@ -113,6 +119,7 @@ final class OfflineOutbox {
         try Self.validateReferences(payload)
         let token = Self.normalizedToken(clientToken)
         return try mutate { s in
+            guard s.nextSeq > 0 && s.nextSeq < Int64.max else { throw OfflineOutboxError.invalidState }
             let change = PendingChange(id: UUID(), seq: s.nextSeq, clientToken: token,
                                        capturedAt: capturedAt ?? now(), payload: payload, state: .pending,
                                        revision: 1, followUp: .none, isTombstone: false, attemptCount: 0,

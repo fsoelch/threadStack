@@ -128,5 +128,22 @@ drei Stellen.
   Rich-Text-Editoren gemountet werden, ist per Overlay-Klick danach faktisch
   nicht mehr schliessbar.
 
+- **Reine Fachlogik-Module mit Swift-Zwilling (`public/links.js` <-> `LinkLogic.swift`)**
+  tragen im Kopfkommentar die "1:1 umzusetzenden" Regeln. Developer schaerfen die Regel
+  im Code nach (z.B. Zusatzbedingung "aktuelle Ablage vorhanden"), lassen den
+  Kopfkommentar aber auf dem Vertragstext stehen — und einzelne Funktionen
+  (`notificationKey`) umgehen den zentralen `normalize()`-Pfad und pruefen das Rohfeld.
+  Immer: Regelkommentar vs. Code vs. jede Funktion einzeln abgleichen, Inkonsistenz per
+  `node -e` mit einem kaputten Grenzfall-Objekt nachweisen. Rueckgabe-Shapes im Kommentar
+  sind oft unvollstaendig (Zusatzfelder wie ariaLabel/color fehlen).
+
 Siehe auch [[threadstack-review-konventionen]], [[threadstack-testmuster]] und
 [[threadstack-aggregierte-snippets]].
+
+- **Client-Token-Erzeugung existiert schon:** `makeProgressClientToken()` in app.js (randomUUID +
+  Fallback, Format `^[A-Za-z0-9_-]{1,64}$`). Neue Features bauen gern eine zweite, wortgleiche
+  `new<X>ClientToken()` — als Duplikat melden (umbenennen zu generischem `makeClientToken`).
+- **Modul-Stub im Produktionscode fuer Tests:** Host-Pakete legen gern `const X_STUB = {...}` +
+  `TL() { return window.X || X_STUB }` an, weil aeltere jsdom-Tests index.html ohne das neue Skript
+  laden. Der Stub ist eine unvollstaendige zweite API-Kopie, die still driftet; besser die Alt-Tests
+  das Modul inline injizieren lassen (Muster `INDEX_RAW.replace('<script defer src=...>', ...)`).

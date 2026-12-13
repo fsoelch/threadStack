@@ -6,7 +6,7 @@ metadata:
 ---
 
 Tests laufen ueber `node --test --test-force-exit test/*.test.js` mit `supertest`
-(einzige devDependency) und better-sqlite3 `:memory:`.
+und `jsdom` (beide devDependencies, jsdom ist also KEIN neuer Abhaengigkeitsfund) und better-sqlite3 `:memory:`.
 
 **Why:** Weil Arbeitspakete isoliert in Worktrees entstehen, bauen developer-Agenten
 regelmaessig einen eigenen Test-Harness mit handgeschriebenem In-Memory-Schema, statt
@@ -71,9 +71,9 @@ wiederkehrende blinde Flecken, die ein gruener Testlauf nicht sichtbar macht.
 Behauptungen aus dem Abschlussbericht (N+1-Freiheit, Alles-oder-nichts, Idempotenz)
 lassen sich mit einem kleinen Probe-Skript direkt nachmessen, z.B. `db.prepare`
 temporaer wrappen und Statements zaehlen. Das ist schneller und belastbarer als
-reines Code-Lesen. Worktrees unter `.claude/worktrees/` haben KEIN eigenes
-`node_modules` (Stand 2026-09-06 nachgeprueft — eine frueher hier notierte
-gegenteilige Annahme war falsch); `npm test` funktioniert dort nur, weil Node beim
+reines Code-Lesen. Worktrees unter `.claude/worktrees/` haben meist KEIN eigenes
+`node_modules` (Stand 2026-09-06; seit 2026-11 legen Orchestratoren teils einen
+untracked Symlink `node_modules` im Worktree an — vorher `ls` pruefen); `npm test` funktioniert dort nur, weil Node beim
 Aufloesen nach oben laeuft. Ein Probe-Skript im Scratchpad braucht daher:
 devDependencies (`supertest`) per absolutem Pfad aus
 `/Users/Florian.Soelch/ownCloud/Projekte/personly/node_modules`, Pruefling/`test/helpers` per absolutem
@@ -94,7 +94,8 @@ leer, mit dem Fix ueberleben sie). Fehlerpfade lassen sich verlaesslich ueber ei
 Indexnamen-Kollision erzwingen, wenn der Rebuild `CREATE INDEX` ohne `IF NOT EXISTS`
 nutzt — damit sind `finally`-Block und Rollback in einem Durchgang messbar.
 
-**Baseline des Testlaufs (Stand 2026-09, vor jedem Urteil neu gegenpruefen):**
+**Zusatz 2026-11-30:** `test/export.test.js` "Export: Performance — 200 Wissensseiten ... <=10s" flakt unter Gesamtlast (isoliert gruen).
+**Baseline des Testlaufs (Stand 2026-11-29 auf feature/verlinkung: 2 fails = nur badgeHtml, 1431 Tests; vorher Stand 2026-11: 3 fails = badgeHtml (2 gezaehlt) + `GET /contacts ... kein N+1` (TypeError reading '0'), ausserhalb jedes Links-Pakets; Stand 2026-09, vor jedem Urteil neu gegenpruefen):**
 `test/progress_web_helpers.test.js` -> "badgeHtml: Fortschritts-Badge-Markup" schlaegt
 DETERMINISTISCH auch auf `main` ohne das Arbeitspaket fehl (kein Flake, vorbestehend):
 Ursache ist ein hart kodiertes `lastEntryAt` gegen ein `\d+ Tagen`-Regex, das mit

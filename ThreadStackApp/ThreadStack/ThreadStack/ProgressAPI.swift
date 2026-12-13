@@ -94,6 +94,22 @@ private struct ProgressErrorBody: Decodable {
     let code: String?
 }
 
+struct NextStepProposal: Decodable {
+    let status: String
+    let text: String?
+    let sourceVersion: String?
+    let proposalId: String?
+    let errorCode: String?
+}
+
+private struct NextStepSummary: Decodable {
+    let next_step: NextStepProposal?
+}
+
+private struct NextStepSummaryResponse: Decodable {
+    let summaries: [String: NextStepSummary]
+}
+
 extension ProgressError {
     /// Bildet den stabilen Server-`code` auf den passenden `ProgressError`-
     /// Case ab (siehe Vertragstabelle). Unbekannter/fehlender `code` (aber
@@ -226,6 +242,23 @@ extension AppState {
     func saveProgressNextStep(refType: String, refId: String, nextStep: String) async throws -> ProgressMeta {
         let path = progressPath(["progress", refType, refId, "next-step"])
         return try await progressRequest("PUT", path, body: ["nextStep": nextStep])
+    }
+
+    func loadNextStepProposal(refType: String, refId: String) async throws -> NextStepProposal? {
+        let path = progressPath(["summaries"], query: [("refs", "\(refType):\(refId)")])
+        let result: NextStepSummaryResponse = try await progressRequest("GET", path)
+        return result.summaries["\(refType):\(refId)"]?.next_step
+    }
+
+    func actOnNextStepProposal(refType: String, refId: String, action: String, sourceVersion: String, proposalId: String, expectedNextStep: String) async throws {
+        let path = progressPath(["summaries", "next_step", refType, refId, action])
+        try await progressRequestNoContent("POST", path, body: ["sourceVersion": sourceVersion, "proposalId": proposalId, "expectedNextStep": expectedNextStep])
+    }
+
+    func regenerateNextStepProposal(refType: String, refId: String, confirmed: Bool) async throws {
+        let path = progressPath(["summaries", "next_step", refType, refId, "regenerate"], query: confirmed ? [("confirm", "true")] : [])
+        struct PendingResponse: Decodable { let status: String }
+        let _: PendingResponse = try await progressRequest("POST", path, body: [:])
     }
 
     /// `clientToken` wird vom Aufrufer (i.d.R. `ProgressStore`) erzeugt und
