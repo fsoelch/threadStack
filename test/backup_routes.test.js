@@ -24,7 +24,7 @@ const REQUIRED_SCHEMA = `
   CREATE VIRTUAL TABLE search_index USING fts5(ref_type UNINDEXED, ref_id UNINDEXED, user_id UNINDEXED, title, body);
 `;
 
-function buildTestApp() {
+function buildTestApp({ maxUploadBytes } = {}) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'backup-routes-test-'));
   const db = new Database(path.join(dir, 'app.db'));
   db.pragma('foreign_keys = ON');
@@ -53,6 +53,7 @@ function buildTestApp() {
   app.use('/api/backup', createBackupRouter({
     db, requireAdmin, backupsDir, sessionStore, rebuildSearchIndex,
     now: () => new Date(2026, 8, 12, 3, 0, 0),
+    ...(maxUploadBytes ? { maxUploadBytes } : {}),
   }));
 
   return { app, db, dir, backupsDir, sessionStore };
@@ -326,4 +327,80 @@ test('POST /restore-upload: leerer Body -> 400 INVALID_FILE', async (t) => {
     .send(Buffer.alloc(0));
   assert.equal(res.status, 400);
   assert.equal(res.body.code, 'INVALID_FILE');
+});
+
+// Streaming-Upload (Security-Review AXET-35aa071e): kein Puffern im Speicher, Byte-Limit auch
+// ohne Content-Length (chunked), Temp-Dateien werden in jedem Fall entfernt.
+function uploadTempFiles(backupsDir) {
+  return fs.existsSync(backupsDir) ? fs.readdirSync(backupsDir).filter(n => n.startsWith('.upload-tmp-')) : [];
+}
+
+test('POST /restore-upload: Temp-Datei wird nach Erfolg, 422 und leerem Body entfernt', async (t) => {
+  const { app, dir, db: liveDb, backupsDir } = buildTestApp();
+  t.after(() => cleanup(dir));
+  const agent = await loginAgent(app, 'admin1');
+
+  await agent.post('/api/backup/restore-upload').set('Content-Type', 'application/octet-stream')
+    .send(Buffer.from('keine sqlite datei'));
+  await agent.post('/api/backup/restore-upload').set('Content-Type', 'application/octet-stream').send(Buffer.alloc(0));
+
+  const srcPath = path.join(dir, 'upload-source.sqlite');
+  await liveDb.backup(srcPath);
+  const ok = await agent.post('/api/backup/restore-upload').set('Content-Type', 'application/octet-stream')
+    .send(fs.readFileSync(srcPath));
+  assert.equal(ok.status, 200);
+
+  // unlink nach der Antwort ist asynchron: kurz warten.
+  for (let i = 0; i < 20 && uploadTempFiles(backupsDir).length; i++) await new Promise(r => setTimeout(r, 25));
+  assert.deepEqual(uploadTempFiles(backupsDir), []);
+});
+
+test('POST /restore-upload: chunked Upload ohne Content-Length ueber dem Limit -> 413, Teildatei wird entfernt', async (t) => {
+  const { app, dir, backupsDir } = buildTestApp({ maxUploadBytes: 1024 * 1024 });
+  t.after(() => cleanup(dir));
+  const agent = await loginAgent(app, 'admin1');
+  const cookie = agent.jar.getCookies({ domain: '127.0.0.1', path: '/', secure: false, script: false }).toValueString();
+
+  const http = require('http');
+  const server = app.listen(0); // dual-stack wie supertest (explizites 127.0.0.1 kann Ports anderer Testprozesse doppelt belegen)
+  await new Promise(r => server.once('listening', r));
+  t.after(() => new Promise(r => server.close(r)));
+
+  const status = await new Promise((resolve, reject) => {
+    const req = http.request({
+      host: '127.0.0.1', port: server.address().port, path: '/api/backup/restore-upload', method: 'POST',
+      headers: { 'Content-Type': 'application/octet-stream', 'Transfer-Encoding': 'chunked', Cookie: cookie },
+    }, (res) => {
+      let body = '';
+      res.on('data', d => { body += d; });
+      res.on('end', () => resolve({ status: res.statusCode, body }));
+    });
+    // Der Server bricht ab, sobald das Limit ueberschritten ist: Schreibfehler/Reset sind erwartbar.
+    req.on('error', (e) => { if (e.code !== 'ECONNRESET' && e.code !== 'EPIPE') reject(e); });
+    const chunk = Buffer.alloc(1024 * 1024, 1);
+    let sent = 0;
+    (function write() {
+      while (sent < 3) { // 3 MB > 1 MB Limit
+        sent++;
+        if (!req.write(chunk)) return req.once('drain', write);
+      }
+      req.end();
+    })();
+    setTimeout(() => reject(new Error('Timeout')), 30000).unref();
+  });
+
+  assert.equal(status.status, 413);
+  assert.equal(JSON.parse(status.body).code, 'PAYLOAD_TOO_LARGE');
+  for (let i = 0; i < 20 && uploadTempFiles(backupsDir).length; i++) await new Promise(r => setTimeout(r, 25));
+  assert.deepEqual(uploadTempFiles(backupsDir), [], 'Teildatei muss entfernt sein');
+});
+
+test('POST /restore-upload: nicht Admin -> 403, es wird nichts auf die Platte geschrieben', async (t) => {
+  const { app, dir, backupsDir } = buildTestApp();
+  t.after(() => cleanup(dir));
+  const agent = await loginAgent(app, 'user1');
+  const res = await agent.post('/api/backup/restore-upload').set('Content-Type', 'application/octet-stream')
+    .send(Buffer.from('x'.repeat(1000)));
+  assert.equal(res.status, 403);
+  assert.deepEqual(uploadTempFiles(backupsDir), []);
 });
